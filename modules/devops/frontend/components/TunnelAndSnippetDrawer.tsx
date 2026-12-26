@@ -57,6 +57,7 @@ export function fillSnippetParams(command: string, values: Record<string, string
 export function TunnelAndSnippetDrawer({
   deviceId,
   defaultTab = "snippets",
+  allowTunnels = true,
   onClose,
   onSendActive,
   onBroadcastAll,
@@ -65,13 +66,14 @@ export function TunnelAndSnippetDrawer({
 }: {
   deviceId: number;
   defaultTab?: "tunnels" | "snippets";
+  allowTunnels?: boolean;
   onClose: () => void;
   onSendActive: (cmd: string) => void;
   onBroadcastAll: (cmd: string) => void;
   onSnippetsChanged?: (items: SnippetItem[]) => void;
   onToast?: (msg: string) => void;
 }) {
-  const [tab, setTab] = useState<"tunnels" | "snippets">(defaultTab);
+  const [tab, setTab] = useState<"tunnels" | "snippets">(allowTunnels ? defaultTab : "snippets");
 
   // Tunnels
   const [tunnels, setTunnels] = useState<TunnelItem[]>([]);
@@ -131,12 +133,13 @@ export function TunnelAndSnippetDrawer({
   }, [loadSnippets]);
 
   useEffect(() => {
+    if (!allowTunnels) return;
     loadTunnels();
     const timer = setInterval(() => {
       if (tab === "tunnels" && deviceId > 0) loadTunnels();
     }, 3000);
     return () => clearInterval(timer);
-  }, [loadTunnels, tab, deviceId]);
+  }, [loadTunnels, tab, deviceId, allowTunnels]);
 
   async function handleCreateTunnel(e: FormEvent) {
     e.preventDefault();
@@ -286,18 +289,20 @@ export function TunnelAndSnippetDrawer({
             <Code2 className="h-3.5 w-3.5" />
             命令片段与广播 ({snippets.length})
           </button>
-          <button
-            type="button"
-            onClick={() => setTab("tunnels")}
-            className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium ${
-              tab === "tunnels"
-                ? "bg-[#1e2636] text-[#38bdf8]"
-                : "text-[#8b949e] hover:text-[#e6edf3]"
-            }`}
-          >
-            <ArrowRightLeft className="h-3.5 w-3.5" />
-            SSH 端口转发隧道 ({tunnels.filter((t) => t.running).length}/{tunnels.length})
-          </button>
+          {allowTunnels && (
+            <button
+              type="button"
+              onClick={() => setTab("tunnels")}
+              className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium ${
+                tab === "tunnels"
+                  ? "bg-[#1e2636] text-[#38bdf8]"
+                  : "text-[#8b949e] hover:text-[#e6edf3]"
+              }`}
+            >
+              <ArrowRightLeft className="h-3.5 w-3.5" />
+              SSH 端口转发隧道 ({tunnels.filter((t) => t.running).length}/{tunnels.length})
+            </button>
+          )}
         </div>
         <div className="flex items-center gap-1.5">
           {tab === "snippets" ? (

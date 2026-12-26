@@ -19,23 +19,56 @@ type ProxyConfig struct {
 	Type     string `json:"type"` // none | socks5 | http
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
+	Addr     string `json:"addr,omitempty"` // legacy "host:port" compatibility
 	Username string `json:"username"`
 	Password string `json:"password"`
+}
+
+func (p ProxyConfig) resolvedHostPort() (string, int) {
+	host := strings.TrimSpace(p.Host)
+	port := p.Port
+	if (host == "" || port <= 0) && strings.TrimSpace(p.Addr) != "" {
+		if h, ps, err := net.SplitHostPort(strings.TrimSpace(p.Addr)); err == nil {
+			host = strings.Trim(h, "[]")
+			var pn int
+			if _, serr := fmt.Sscanf(ps, "%d", &pn); serr == nil && pn > 0 && pn <= 65535 {
+				port = pn
+			}
+		}
+	}
+	return host, port
 }
 
 type KnockStep struct {
 	Port     int    `json:"port"`
 	Protocol string `json:"protocol"` // tcp | udp
+	Proto    string `json:"proto,omitempty"` // legacy compatibility
 	DelayMs  int    `json:"delay_ms"`
 }
 
-// performPortKnocking sends the configured TCP/UDP knock sequence before SSH dial
+// bufferedConn preserves bytes already buffered by bufio.Reader after HTTP CONNECT.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+// performPortKnocking sends the configured TCP/UDP knock sequence before SSH dial (capped at 10 steps)
 func performPortKnocking(host string, steps []KnockStep) {
+	if len(steps) > 10 {
+		steps = steps[:10]
+	}
 	for _, st := range steps {
 		if st.Port <= 0 || st.Port > 65535 {
 			continue
 		}
-		proto := strings.ToLower(st.Protocol)
+		proto := strings.ToLower(strings.TrimSpace(st.Protocol))
+		if proto == "" {
+			proto = strings.ToLower(strings.TrimSpace(st.Proto))
+		}
 		if proto != "udp" {
 			proto = "tcp"
 		}
@@ -65,11 +98,12 @@ func dialTCPWithProxy(targetAddr string, pcfg ProxyConfig, timeout time.Duration
 	}
 
 	pType := strings.ToLower(strings.TrimSpace(pcfg.Type))
-	if pType == "" || pType == "none" || strings.TrimSpace(pcfg.Host) == "" || pcfg.Port <= 0 {
+	pHost, pPort := pcfg.resolvedHostPort()
+	if pType == "" || pType == "none" || pHost == "" || pPort <= 0 {
 		return baseDialer.Dial("tcp", targetAddr)
 	}
 
-	proxyAddr := net.JoinHostPort(strings.TrimSpace(pcfg.Host), fmt.Sprintf("%d", pcfg.Port))
+	proxyAddr := net.JoinHostPort(pHost, fmt.Sprintf("%d", pPort))
 	switch pType {
 	case "socks5":
 		var auth *xproxy.Auth
@@ -87,6 +121,7 @@ func dialTCPWithProxy(targetAddr string, pcfg ProxyConfig, timeout time.Duration
 		if err != nil {
 			return nil, fmt.Errorf("HTTP 代理连接失败: %w", err)
 		}
+		_ = conn.SetDeadline(time.Now().Add(timeout))
 		req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetAddr, targetAddr)
 		if pcfg.Username != "" {
 			cred := base64.StdEncoding.EncodeToString([]byte(pcfg.Username + ":" + pcfg.Password))
@@ -107,6 +142,10 @@ func dialTCPWithProxy(targetAddr string, pcfg ProxyConfig, timeout time.Duration
 		if resp.StatusCode != 200 {
 			_ = conn.Close()
 			return nil, fmt.Errorf("HTTP 代理拒绝 CONNECT: %s", resp.Status)
+		}
+		_ = conn.SetDeadline(time.Time{})
+		if br.Buffered() > 0 {
+			return &bufferedConn{Conn: conn, r: br}, nil
 		}
 		return conn, nil
 

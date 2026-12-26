@@ -177,7 +177,8 @@ done
 	// 3) If not found, automatically fall back to 1-second live inbound TCP connection capture (ss)
 	return `sh -c '
 CAND=""
-for p in /var/log/nginx/access.log /www/wwwlogs/*.log /var/log/nginx/*access*.log /var/log/openresty/access.log /var/log/apache2/access.log /var/log/httpd/access_log /var/log/caddy/access.log /var/log/traefik/access.log; do
+for p in /var/log/nginx/access.log /var/log/nginx/*access*.log /www/wwwlogs/*access*.log /www/wwwlogs/*.log /var/log/openresty/access.log /var/log/apache2/access.log /var/log/httpd/access_log /var/log/caddy/access.log /var/log/traefik/access.log; do
+  case "$p" in *error.log|*error_log) continue ;; esac
   if [ -f "$p" ] && [ -r "$p" ] && [ -s "$p" ]; then
     CAND="$p"
     break
@@ -236,6 +237,7 @@ func (h *handler) runRemoteCollectorLoop(dev *Device, runner *remoteTrafficRunne
 		runner.setState("error", "", "启动远端采集脚本失败: "+err.Error())
 		return
 	}
+	defer runner.stop()
 
 	// Idle watchdog: close SSH stream automatically if frontend stopped polling for > 25s
 	go func() {

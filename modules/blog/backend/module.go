@@ -9,8 +9,10 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -571,6 +573,15 @@ func (h *handler) createNote(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"id": id, "slug": slug, "space": space})
 }
 
+func escapeLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
+var reValidBlogSlug = regexp.MustCompile(`^[a-zA-Z0-9._\-\x{4e00}-\x{9fff}]{1,128}$`)
+
 func (h *handler) updateNote(c *gin.Context) {
 	claims, ok := middleware.CurrentUser(c)
 	if !ok {
@@ -579,8 +590,10 @@ func (h *handler) updateNote(c *gin.Context) {
 	}
 	id := c.Param("id")
 	var ownerID int64
-	var existingSpace string
-	if err := h.db.QueryRow(`SELECT user_id, space FROM blog_notes WHERE id = ?`, id).Scan(&ownerID, &existingSpace); err != nil {
+	var existingSpace, existingSlug string
+	var existingPublished int
+	var oldNoteBytes int64
+	if err := h.db.QueryRow(`SELECT user_id, space, slug, published, LENGTH(CAST(content AS BLOB)) + LENGTH(CAST(title AS BLOB)) FROM blog_notes WHERE id = ?`, id).Scan(&ownerID, &existingSpace, &existingSlug, &existingPublished, &oldNoteBytes); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "note not found"})
 		return
 	}
@@ -597,10 +610,20 @@ func (h *handler) updateNote(c *gin.Context) {
 		Summary   string   `json:"summary"`
 		Content   string   `json:"content"`
 		Tags      []string `json:"tags"`
-		Published bool     `json:"published"`
+		Published *bool    `json:"published"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	newSlug := strings.TrimSpace(req.Slug)
+	newTitle := strings.TrimSpace(req.Title)
+	if newSlug == "" || strings.ContainsAny(newSlug, "/\\?#") || !reValidBlogSlug.MatchString(newSlug) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的 slug（不能包含斜杠或特殊 URL 字符）"})
+		return
+	}
+	if newTitle == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "标题不能为空"})
 		return
 	}
 	space := strings.TrimSpace(req.Space)
@@ -615,29 +638,44 @@ func (h *handler) updateNote(c *gin.Context) {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "单篇笔记大小不能超过 2 MB"})
 		return
 	}
-	usedNotes, usedMedia := h.calcSpaceBytes(space, ownerID)
-	quota := h.getSpaceQuota(space)
-	if usedNotes+usedMedia+int64(len(req.Content)) > quota+2<<20 {
-		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "空间存储配额不足，无法保存更多内容"})
-		return
+	newNoteBytes := int64(len(req.Content) + len(newTitle))
+	if newNoteBytes > oldNoteBytes {
+		spaceOwner := h.resolveSpaceOwnerID(space)
+		usedNotes, usedMedia := h.calcSpaceBytes(space, spaceOwner)
+		quota := h.getSpaceQuota(space)
+		if usedNotes-oldNoteBytes+usedMedia+newNoteBytes > quota {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "空间存储配额不足，无法保存更多内容"})
+			return
+		}
 	}
-	if strings.TrimSpace(req.Category) == "" {
-		req.Category = "默认分类"
+	cat := strings.TrimSpace(req.Category)
+	if cat == "" {
+		cat = "默认分类"
 	}
 	if req.Tags == nil {
 		req.Tags = []string{}
 	}
 	tagsJSON, _ := json.Marshal(req.Tags)
-	pub := 0
-	if req.Published {
-		pub = 1
+	pub := existingPublished
+	if req.Published != nil {
+		if *req.Published {
+			pub = 1
+		} else {
+			pub = 0
+		}
 	}
 
-	res, err := h.db.Exec(`
+	tx, err := h.db.Begin()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`
 		UPDATE blog_notes SET space=?, category=?, slug=?, title=?, summary=?, content=?, tags=?, published=?, updated_at=?
 		WHERE id=?`,
-		space, strings.TrimSpace(req.Category), strings.TrimSpace(req.Slug),
-		strings.TrimSpace(req.Title), req.Summary, req.Content, string(tagsJSON), pub, time.Now().UTC(), id,
+		space, cat, newSlug, newTitle, req.Summary, req.Content, string(tagsJSON), pub, time.Now().UTC(), id,
 	)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -647,8 +685,18 @@ func (h *handler) updateNote(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "note not found"})
 		return
 	}
-	_, _ = h.db.Exec(`INSERT OR IGNORE INTO blog_categories (user_id, space, path) VALUES (?, ?, ?)`, ownerID, space, strings.TrimSpace(req.Category))
-	c.JSON(http.StatusOK, gin.H{"ok": true})
+	if newSlug != existingSlug {
+		if _, err := tx.Exec(`UPDATE blog_comments SET note_slug = ? WHERE note_slug = ?`, newSlug, existingSlug); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+	}
+	_, _ = tx.Exec(`INSERT OR IGNORE INTO blog_categories (user_id, space, path) VALUES (?, ?, ?)`, ownerID, space, cat)
+	if err := tx.Commit(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "slug": newSlug})
 }
 
 func (h *handler) deleteNote(c *gin.Context) {
@@ -659,7 +707,8 @@ func (h *handler) deleteNote(c *gin.Context) {
 	}
 	id := c.Param("id")
 	var ownerID int64
-	if err := h.db.QueryRow(`SELECT user_id FROM blog_notes WHERE id = ?`, id).Scan(&ownerID); err != nil {
+	var slug string
+	if err := h.db.QueryRow(`SELECT user_id, slug FROM blog_notes WHERE id = ?`, id).Scan(&ownerID, &slug); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "note not found"})
 		return
 	}
@@ -667,7 +716,21 @@ func (h *handler) deleteNote(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "无权删除他人文章"})
 		return
 	}
-	if _, err := h.db.Exec(`DELETE FROM blog_notes WHERE id = ?`, id); err != nil {
+	tx, err := h.db.Begin()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM blog_comments WHERE note_slug = ?`, slug); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM blog_notes WHERE id = ?`, id); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -741,6 +804,7 @@ func (h *handler) deleteCategory(c *gin.Context) {
 	}
 	space := strings.TrimSpace(c.Query("space"))
 	cat := strings.TrimSpace(c.Query("path"))
+	cat = strings.Trim(strings.ReplaceAll(cat, `\`, "/"), "/")
 	if space == "" || cat == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "space and path are required"})
 		return
@@ -749,13 +813,30 @@ func (h *handler) deleteCategory(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "无权删除他人空间的分类"})
 		return
 	}
-	_, _ = h.db.Exec(`DELETE FROM blog_categories WHERE space = ? AND (path = ? OR path LIKE ?)`, space, cat, cat+"/%")
+	likePrefix := escapeLike(cat) + "/%"
+	if _, err := h.db.Exec(`DELETE FROM blog_categories WHERE space = ? AND (path = ? OR path LIKE ? ESCAPE '\')`, space, cat, likePrefix); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (h *handler) canAccessNoteSlug(c *gin.Context, slug string) bool {
+	var ownerID int64
+	var published int
+	if err := h.db.QueryRow(`SELECT user_id, published FROM blog_notes WHERE slug = ?`, slug).Scan(&ownerID, &published); err != nil {
+		return false
+	}
+	if published == 1 {
+		return true
+	}
+	claims, ok := middleware.CurrentUser(c)
+	return ok && (claims.Role == "admin" || claims.UserID == ownerID)
 }
 
 func (h *handler) listComments(c *gin.Context) {
 	slug := strings.TrimSpace(c.Query("slug"))
-	if slug == "" {
+	if slug == "" || !h.canAccessNoteSlug(c, slug) {
 		c.JSON(http.StatusOK, gin.H{"items": []BlogComment{}})
 		return
 	}
@@ -789,8 +870,18 @@ func (h *handler) createComment(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	slug := strings.TrimSpace(req.NoteSlug)
+	content := strings.TrimSpace(req.Content)
+	if slug == "" || content == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "评论内容不能为空"})
+		return
+	}
+	if !h.canAccessNoteSlug(c, slug) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "文章不存在或未发布"})
+		return
+	}
 	res, err := h.db.Exec(`INSERT INTO blog_comments (user_id, note_slug, author, content, created_at) VALUES (?, ?, ?, ?, ?)`,
-		claims.UserID, strings.TrimSpace(req.NoteSlug), claims.Username, strings.TrimSpace(req.Content), time.Now().UTC())
+		claims.UserID, slug, claims.Username, content, time.Now().UTC())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -906,6 +997,8 @@ func (h *handler) uploadMedia(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "未登录"})
 		return
 	}
+	// Cap raw request body before FormFile spools multipart payload to disk/memory
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 32<<20)
 	file, header, err := c.Request.FormFile("file")
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "missing file"})
@@ -1000,9 +1093,18 @@ func (h *handler) serveUpload(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	if _, err := os.Stat(full); err != nil {
+	fi, err := os.Stat(full)
+	if err != nil || fi.IsDir() {
 		c.Status(http.StatusNotFound)
 		return
+	}
+	ext := strings.ToLower(filepath.Ext(full))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp3", ".m4a", ".wav", ".ogg", ".flac":
+		// Inline safe media rendering
+	default:
+		// Force download for .md/.txt/.pdf/.zip to prevent same-origin HTML/XSS sniffing
+		c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(full)))
 	}
 	c.File(full)
 }
@@ -1116,6 +1218,8 @@ func (h *handler) getUsage(c *gin.Context) {
 	}
 	files := make([]mediaFile, 0)
 	var mediaBytes int64
+	claims, hasUser := middleware.CurrentUser(c)
+	canViewFiles := hasUser && h.canManageSpace(claims, space)
 
 	userDir := filepath.Join(h.uploadDir, strconv.FormatInt(ownerUID, 10))
 	if entries, err := os.ReadDir(userDir); err == nil {
@@ -1125,12 +1229,14 @@ func (h *handler) getUsage(c *gin.Context) {
 			}
 			if info, err := e.Info(); err == nil {
 				mediaBytes += info.Size()
-				files = append(files, mediaFile{
-					Name:    e.Name(),
-					Size:    info.Size(),
-					URL:     fmt.Sprintf("/api/blog/uploads/%d/%s", ownerUID, e.Name()),
-					ModTime: info.ModTime(),
-				})
+				if canViewFiles {
+					files = append(files, mediaFile{
+						Name:    e.Name(),
+						Size:    info.Size(),
+						URL:     fmt.Sprintf("/api/blog/uploads/%d/%s", ownerUID, url.PathEscape(e.Name())),
+						ModTime: info.ModTime(),
+					})
+				}
 			}
 		}
 	}
@@ -1143,12 +1249,14 @@ func (h *handler) getUsage(c *gin.Context) {
 				}
 				if info, err := e.Info(); err == nil {
 					mediaBytes += info.Size()
-					files = append(files, mediaFile{
-						Name:    e.Name(),
-						Size:    info.Size(),
-						URL:     "/api/blog/uploads/" + e.Name(),
-						ModTime: info.ModTime(),
-					})
+					if canViewFiles {
+						files = append(files, mediaFile{
+							Name:    e.Name(),
+							Size:    info.Size(),
+							URL:     "/api/blog/uploads/" + url.PathEscape(e.Name()),
+							ModTime: info.ModTime(),
+						})
+					}
 				}
 			}
 		}
@@ -1202,10 +1310,11 @@ func (h *handler) setQuota(c *gin.Context) {
 	if req.MB > 10240 {
 		req.MB = 10240
 	}
+	ownerUID := h.resolveSpaceOwnerID(space)
 	_, err := h.db.Exec(`
 		INSERT INTO blog_settings (key, user_id, value, updated_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET user_id=excluded.user_id, value=excluded.value, updated_at=excluded.updated_at`,
-		"quota:"+space, claims.UserID, fmt.Sprintf("%d", req.MB), time.Now().UTC(),
+		"quota:"+space, ownerUID, fmt.Sprintf("%d", req.MB), time.Now().UTC(),
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

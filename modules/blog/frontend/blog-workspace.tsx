@@ -143,6 +143,10 @@ function buildCategoryTree(notes: BlogNote[], extraCats: string[]): TreeNode[] {
   return roots.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
 }
 
+function countTreeNotes(node: TreeNode): number {
+  return node.notes.length + node.children.reduce((acc, ch) => acc + countTreeNotes(ch), 0);
+}
+
 function DirectoryTreeBranch({
   node,
   activeSlug,
@@ -180,7 +184,7 @@ function DirectoryTreeBranch({
           )}
           <span className="truncate font-medium">{node.name}</span>
           <span className="ml-auto shrink-0 rounded-full bg-[var(--bg)] px-1.5 py-0.5 font-mono text-[10px] leading-none text-[var(--muted)]">
-            {node.notes.length}
+            {countTreeNotes(node)}
           </span>
         </button>
 
@@ -287,6 +291,9 @@ export function BlogWorkspace({
   const [usageOpen, setUsageOpen] = useState(false);
   const [quotaInputMB, setQuotaInputMB] = useState("200");
   const [wallDraft, setWallDraft] = useState<BlogWallConfig>(wall);
+  const wallSnapshotRef = useRef<BlogWallConfig | null>(null);
+  const loadSeqRef = useRef(0);
+  const consumedInitialSlugRef = useRef<string>("");
 
   // Editor state
   const [editing, setEditing] = useState(false);
@@ -335,6 +342,7 @@ export function BlogWorkspace({
 
   const loadSpaceData = useCallback(
     async (targetSpace: string, selectSlug?: string) => {
+      const seq = ++loadSeqRef.current;
       const [spRes, notesRes, catsRes, usageRes] = await Promise.all([
         apiFetch<{ spaces: string[] }>("/api/blog/spaces").catch(() => ({
           spaces: ["admin"],
@@ -351,6 +359,7 @@ export function BlogWorkspace({
           `/api/blog/usage?space=${encodeURIComponent(targetSpace)}`
         ).catch(() => null),
       ]);
+      if (seq !== loadSeqRef.current) return;
 
       setSpaces(spRes.spaces);
       setNotes(notesRes.items);
@@ -370,13 +379,14 @@ export function BlogWorkspace({
           const single = await apiFetch<BlogNote>(
             `/api/blog/notes/${encodeURIComponent(selectSlug)}`
           );
-          if (single && single.space !== targetSpace) {
+          if (seq !== loadSeqRef.current) return;
+          if (single && single.space !== targetSpace && !userSwitchedSpaceRef.current) {
             setSpace(single.space);
           }
           setActiveNote(single);
           return;
         } catch {
-          // ignore
+          if (seq !== loadSeqRef.current) return;
         }
       }
       setActiveNote(notesRes.items[0] || null);
@@ -385,7 +395,12 @@ export function BlogWorkspace({
   );
 
   useEffect(() => {
-    loadSpaceData(space, initialSlug);
+    let slugToLoad: string | undefined;
+    if (initialSlug && consumedInitialSlugRef.current !== initialSlug) {
+      consumedInitialSlugRef.current = initialSlug;
+      slugToLoad = initialSlug;
+    }
+    loadSpaceData(space, slugToLoad);
   }, [space, initialSlug, loadSpaceData]);
 
   useEffect(() => {
@@ -393,11 +408,19 @@ export function BlogWorkspace({
       setComments([]);
       return;
     }
+    let cancelled = false;
     apiFetch<{ items: BlogComment[] }>(
       `/api/blog/comments?slug=${encodeURIComponent(activeNote.slug)}`
     )
-      .then((r) => setComments(r.items))
-      .catch(() => setComments([]));
+      .then((r) => {
+        if (!cancelled) setComments(r.items);
+      })
+      .catch(() => {
+        if (!cancelled) setComments([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [activeNote?.slug]);
 
   const tree = useMemo(
@@ -603,7 +626,16 @@ export function BlogWorkspace({
           <button
             type="button"
             onClick={() => {
-              setWallOpen((v) => !v);
+              setWallOpen((v) => {
+                if (!v) {
+                  wallSnapshotRef.current = { ...wall };
+                } else if (wallSnapshotRef.current) {
+                  setWall(wallSnapshotRef.current);
+                  setWallDraft(wallSnapshotRef.current);
+                  wallSnapshotRef.current = null;
+                }
+                return !v;
+              });
               setUsageOpen(false);
             }}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${FOCUS_RING} ${
@@ -727,9 +759,13 @@ export function BlogWorkspace({
   async function deleteActiveNote() {
     if (!activeNote) return;
     if (!window.confirm(`确定删除文章「${activeNote.title}」吗？`)) return;
-    await apiFetch(`/api/blog/notes/${activeNote.id}`, { method: "DELETE" });
-    showToast("文章已删除");
-    await loadSpaceData(space);
+    try {
+      await apiFetch(`/api/blog/notes/${activeNote.id}`, { method: "DELETE" });
+      showToast("文章已删除");
+      await loadSpaceData(space);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "删除文章失败");
+    }
   }
 
   async function handleImportMarkdownFiles(files: FileList | null) {
@@ -798,11 +834,10 @@ export function BlogWorkspace({
     if (!file) return;
     const url = await uploadFileToServer(file);
     if (!url) return;
-    const full = `${API_BASE}${url}`;
     const ext = file.name.toLowerCase();
     const snippet = /\.(png|jpe?g|webp|gif)$/i.test(ext)
-      ? `\n![${file.name}](${full})\n`
-      : `\n[${file.name}](${full})\n`;
+      ? `\n![${file.name}](${url})\n`
+      : `\n[${file.name}](${url})\n`;
     setFContent((prev) => prev + snippet);
     showToast("媒体已上传并插入正文");
   }
@@ -817,21 +852,35 @@ export function BlogWorkspace({
     showToast("壁纸图片已上传，点击「保存壁纸」持久化");
   }
 
+  function closeWallModal(revert = true) {
+    if (revert && wallSnapshotRef.current) {
+      setWall(wallSnapshotRef.current);
+      setWallDraft(wallSnapshotRef.current);
+    }
+    wallSnapshotRef.current = null;
+    setWallOpen(false);
+  }
+
   async function saveWallpaperSettings() {
     setWall(wallDraft);
     if (getToken()) {
       try {
-        await apiFetch("/api/blog/settings", {
+        const res = await apiFetch<{ wall?: BlogWallConfig }>("/api/blog/settings", {
           method: "POST",
           body: JSON.stringify(wallDraft),
         });
+        if (res.wall) {
+          setWall(res.wall);
+          setWallDraft(res.wall);
+        }
         showToast("壁纸与外观配置已保存到服务端");
-      } catch {
-        showToast("已应用到本地预览（服务端保存失败）");
+      } catch (err) {
+        showToast(err instanceof Error ? `服务端保存失败：${err.message}` : "已应用到本地预览（服务端保存失败）");
       }
     } else {
       showToast("已应用到本地预览（登录后可同步到服务端）");
     }
+    wallSnapshotRef.current = null;
     setWallOpen(false);
   }
 
@@ -841,24 +890,32 @@ export function BlogWorkspace({
       showToast("无权修改当前空间配额");
       return;
     }
-    await apiFetch("/api/blog/quota", {
-      method: "POST",
-      body: JSON.stringify({ space, mb: Number(quotaInputMB) || 0 }),
-    });
-    showToast("空间配额已更新");
-    await loadSpaceData(space, activeNote?.slug);
+    try {
+      await apiFetch("/api/blog/quota", {
+        method: "POST",
+        body: JSON.stringify({ space, mb: Number(quotaInputMB) || 0 }),
+      });
+      showToast("空间配额已更新");
+      await loadSpaceData(space, activeNote?.slug);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "修改配额失败");
+    }
   }
 
   async function deleteUploadedFile(file: { name: string; url: string }) {
     if (!window.confirm(`确定删除上传文件 ${file.name} 吗？`)) return;
-    const deletePath = file.url.startsWith("/api/blog/uploads/")
-      ? file.url
-      : `/api/blog/uploads/${encodeURIComponent(file.name)}`;
-    await apiFetch(deletePath, {
-      method: "DELETE",
-    });
-    showToast(`已删除 ${file.name} 并释放空间`);
-    await loadSpaceData(space, activeNote?.slug);
+    try {
+      const deletePath = file.url.startsWith("/api/blog/uploads/")
+        ? file.url
+        : `/api/blog/uploads/${encodeURIComponent(file.name)}`;
+      await apiFetch(deletePath, {
+        method: "DELETE",
+      });
+      showToast(`已删除 ${file.name} 并释放空间`);
+      await loadSpaceData(space, activeNote?.slug);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "删除文件失败");
+    }
   }
 
   async function submitComment(e: FormEvent) {
@@ -868,20 +925,28 @@ export function BlogWorkspace({
       showToast("请先登录后发表评论");
       return;
     }
-    await apiFetch("/api/blog/comments", {
-      method: "POST",
-      body: JSON.stringify({ note_slug: activeNote.slug, content: commentText.trim() }),
-    });
-    setCommentText("");
-    const r = await apiFetch<{ items: BlogComment[] }>(
-      `/api/blog/comments?slug=${encodeURIComponent(activeNote.slug)}`
-    );
-    setComments(r.items);
+    try {
+      await apiFetch("/api/blog/comments", {
+        method: "POST",
+        body: JSON.stringify({ note_slug: activeNote.slug, content: commentText.trim() }),
+      });
+      setCommentText("");
+      const r = await apiFetch<{ items: BlogComment[] }>(
+        `/api/blog/comments?slug=${encodeURIComponent(activeNote.slug)}`
+      );
+      setComments(r.items);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "发表评论失败");
+    }
   }
 
   async function deleteComment(id: number) {
-    await apiFetch(`/api/blog/comments/${id}`, { method: "DELETE" });
-    setComments((prev) => prev.filter((c) => c.id !== id));
+    try {
+      await apiFetch(`/api/blog/comments/${id}`, { method: "DELETE" });
+      setComments((prev) => prev.filter((c) => c.id !== id));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "删除评论失败");
+    }
   }
 
   return (
@@ -892,7 +957,10 @@ export function BlogWorkspace({
         accept=".md"
         multiple
         className="hidden"
-        onChange={(e) => handleImportMarkdownFiles(e.target.files)}
+        onChange={(e) => {
+          handleImportMarkdownFiles(e.target.files);
+          e.currentTarget.value = "";
+        }}
       />
 
       {headerSlot}
@@ -981,7 +1049,7 @@ export function BlogWorkspace({
               <div className={`max-h-48 space-y-1.5 overflow-y-auto pr-1 ${SCROLL_THIN}`}>
                 {usage.files.map((f) => (
                   <div
-                    key={f.name}
+                    key={f.url}
                     className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-mono text-xs transition-colors hover:border-[var(--accent-ring)]"
                   >
                     <a
@@ -1026,7 +1094,7 @@ export function BlogWorkspace({
             </div>
             <button
               type="button"
-              onClick={() => setWallOpen(false)}
+              onClick={() => closeWallModal(true)}
               title="关闭"
               className={`rounded-lg p-1.5 text-[var(--muted)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--text-strong)] ${FOCUS_RING}`}
             >
@@ -1055,7 +1123,10 @@ export function BlogWorkspace({
                   type="file"
                   accept="image/*"
                   className="hidden"
-                  onChange={(e) => handleWallFileUpload(e.target.files?.[0])}
+                  onChange={(e) => {
+                    handleWallFileUpload(e.target.files?.[0]);
+                    e.currentTarget.value = "";
+                  }}
                 />
                 <button
                   type="button"
@@ -1154,7 +1225,7 @@ export function BlogWorkspace({
           <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
             <button
               type="button"
-              onClick={() => setWallOpen(false)}
+              onClick={() => closeWallModal(true)}
               className={`${BTN_SECONDARY} bg-[var(--bg)]`}
             >
               取消
@@ -1195,7 +1266,10 @@ export function BlogWorkspace({
                 type="file"
                 accept="image/*,audio/*,.pdf,.zip,.txt"
                 className="hidden"
-                onChange={(e) => handleInsertMedia(e.target.files?.[0])}
+                onChange={(e) => {
+                  handleInsertMedia(e.target.files?.[0]);
+                  e.currentTarget.value = "";
+                }}
               />
               <button
                 type="button"

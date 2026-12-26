@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS users (
 	password_hash TEXT NOT NULL,
 	role TEXT NOT NULL DEFAULT 'user',
 	status TEXT NOT NULL DEFAULT 'active',
+	token_version INTEGER NOT NULL DEFAULT 1,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );`)
 	if err != nil {
@@ -43,7 +44,9 @@ CREATE TABLE IF NOT EXISTS users (
 	// Safe incremental migrations for pre-existing users table
 	_, _ = conn.Exec(`ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`)
 	_, _ = conn.Exec(`ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''`)
+	_, _ = conn.Exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1`)
 	_, _ = conn.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(LOWER(email)) WHERE email != ''`)
+	_, _ = conn.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_unique ON users(LOWER(username))`)
 
 	var userCount int
 	if err := conn.QueryRow("SELECT COUNT(*) FROM users").Scan(&userCount); err != nil {

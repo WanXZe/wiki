@@ -3,7 +3,7 @@
 import { useRouter, useSearchParams } from "next/navigation";
 import { FormEvent, Suspense, useEffect, useState } from "react";
 import { KeyRound, Lock, Mail, Send, UserPlus } from "lucide-react";
-import { apiFetch, setToken } from "@/lib/api";
+import { ApiError, apiFetch, setToken } from "@/lib/api";
 import { useWorkspace } from "@/lib/workspace-context";
 
 type AuthMode = "login" | "register" | "reset";
@@ -55,6 +55,22 @@ function AuthForm() {
     setError("");
     setInfoMsg("");
     setOtpCode("");
+    setCooldown(0);
+  }
+
+  function utf8ByteLen(s: string) {
+    return new TextEncoder().encode(s).length;
+  }
+
+  function resolveSafeNext(raw: string): string {
+    if (!raw || raw.startsWith("//") || raw.startsWith("/\\")) return "/blog";
+    try {
+      const u = new URL(raw, window.location.origin);
+      if (u.origin !== window.location.origin || u.pathname === "/login") return "/blog";
+      return `${u.pathname}${u.search}${u.hash}`;
+    } catch {
+      return "/blog";
+    }
   }
 
   async function handleSendOtp() {
@@ -77,6 +93,9 @@ function AuthForm() {
       setInfoMsg(`验证码已发送至 ${trimmedEmail}，请查收邮件（含垃圾箱）`);
       showToast("邮箱验证码已发送");
     } catch (err) {
+      if (err instanceof ApiError && typeof err.data?.retry_after === "number" && err.data.retry_after > 0) {
+        setCooldown(Math.ceil(err.data.retry_after));
+      }
       setError(err instanceof Error ? err.message : "发送验证码失败");
     } finally {
       setSendingOtp(false);
@@ -103,8 +122,8 @@ function AuthForm() {
           return;
         }
       }
-      if (password.length < 6) {
-        setError("密码长度至少 6 位");
+      if (password.length < 6 || utf8ByteLen(password) > 72) {
+        setError("密码长度须在 6 位以上且不超过 72 字节");
         return;
       }
       if (password !== confirmPwd) {
@@ -122,8 +141,8 @@ function AuthForm() {
         setError("请输入邮箱验证码");
         return;
       }
-      if (password.length < 6) {
-        setError("新密码长度至少 6 位");
+      if (password.length < 6 || utf8ByteLen(password) > 72) {
+        setError("新密码长度须在 6 位以上且不超过 72 字节");
         return;
       }
       if (password !== confirmPwd) {
@@ -168,10 +187,13 @@ function AuthForm() {
         body: JSON.stringify(payload),
       });
       setToken(res.token);
-      await refreshUser();
+      const user = await refreshUser();
+      if (!user) {
+        setError("登录态校验失败，请重试");
+        return;
+      }
       showToast(mode === "login" ? "登录成功" : "注册成功，已自动登录");
-      const safeNext = nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/blog";
-      router.push(safeNext);
+      router.push(resolveSafeNext(nextPath));
       router.refresh();
     } catch (err) {
       setError(

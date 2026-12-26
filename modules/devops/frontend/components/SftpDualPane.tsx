@@ -182,7 +182,11 @@ export function SftpDualPane({
     const sep = localDir.includes("\\") ? "\\" : "/";
     const trimmed = localDir.replace(/[\\/]+$/, "");
     const idx = trimmed.lastIndexOf(sep);
-    if (idx <= 0) return;
+    if (idx < 0) return;
+    if (idx === 0) {
+      loadLocal("/");
+      return;
+    }
     const parent = trimmed.slice(0, idx) + (idx === 2 && sep === "\\" ? "\\" : "");
     loadLocal(parent);
   }
@@ -428,7 +432,10 @@ export function SftpDualPane({
             ref={uploadRef}
             type="file"
             className="hidden"
-            onChange={(e) => uploadBrowserFile(e.target.files?.[0])}
+            onChange={(e) => {
+              uploadBrowserFile(e.target.files?.[0]);
+              e.currentTarget.value = "";
+            }}
           />
           <button
             type="button"

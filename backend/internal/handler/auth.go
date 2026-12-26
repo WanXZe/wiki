@@ -84,8 +84,13 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 			return
 		}
 	case otp.PurposeBindEmail:
+		claims, ok := middleware.CurrentUser(c)
+		if !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "请先登录后再绑定邮箱"})
+			return
+		}
 		var exists int
-		if err := h.db.QueryRow(`SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER(?)`, email).Scan(&exists); err == nil && exists > 0 {
+		if err := h.db.QueryRow(`SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER(?) AND id != ?`, email, claims.UserID).Scan(&exists); err == nil && exists > 0 {
 			c.JSON(http.StatusConflict, gin.H{"error": "该邮箱已被其他账号绑定"})
 			return
 		}
@@ -141,8 +146,8 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "用户名仅支持 3~32 位字母、数字或下划线"})
 		return
 	}
-	if len(req.Password) < 6 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "密码长度至少 6 位"})
+	if len(req.Password) < 6 || len(req.Password) > 72 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "密码长度须为 6~72 字节"})
 		return
 	}
 
@@ -214,7 +219,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		CreatedAt: now,
 	}
 
-	token, err := middleware.GenerateToken(h.cfg.JWTSecret, u.ID, u.Username, u.Role)
+	token, err := middleware.GenerateToken(h.cfg.JWTSecret, u.ID, u.Username, u.Role, 1)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "签发令牌失败"})
 		return
@@ -246,11 +251,17 @@ func (h *AuthHandler) Login(c *gin.Context) {
 
 	identifier := strings.TrimSpace(req.Username)
 	var u model.User
+	var tokenVersion int
 	err := h.db.QueryRow(
-		`SELECT id, username, COALESCE(email, ''), password_hash, role, status, created_at FROM users WHERE username = ? OR (email != '' AND LOWER(email) = LOWER(?))`,
+		`SELECT id, username, COALESCE(email, ''), password_hash, role, status, COALESCE(token_version, 1), created_at FROM users WHERE LOWER(username) = LOWER(?) OR (email != '' AND LOWER(email) = LOWER(?))`,
 		identifier, identifier,
-	).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+	).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.Status, &tokenVersion, &u.CreatedAt)
 	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
+		return
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)); err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
 		return
 	}
@@ -260,12 +271,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)); err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
-		return
-	}
-
-	token, err := middleware.GenerateToken(h.cfg.JWTSecret, u.ID, u.Username, u.Role)
+	token, err := middleware.GenerateToken(h.cfg.JWTSecret, u.ID, u.Username, u.Role, tokenVersion)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "签发令牌失败"})
 		return
@@ -306,8 +312,8 @@ func (h *AuthHandler) ResetPasswordByOTP(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if len(req.NewPassword) < 6 || len(req.NewPassword) > 128 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "新密码长度需在 6~128 位之间"})
+	if len(req.NewPassword) < 6 || len(req.NewPassword) > 72 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "新密码长度须为 6~72 字节"})
 		return
 	}
 	code := strings.TrimSpace(req.OTPCode)
@@ -345,7 +351,7 @@ func (h *AuthHandler) ResetPasswordByOTP(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "密码加密失败"})
 		return
 	}
-	if _, err := h.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(newHash), uid); err != nil {
+	if _, err := h.db.Exec(`UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`, string(newHash), uid); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "更新密码失败"})
 		return
 	}
@@ -456,6 +462,11 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 		return
 	}
 
+	if len(req.NewPassword) < 6 || len(req.NewPassword) > 72 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "新密码长度须为 6~72 字节"})
+		return
+	}
+
 	var hash string
 	if err := h.db.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, claims.UserID).Scan(&hash); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
@@ -470,7 +481,7 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to hash password"})
 		return
 	}
-	if _, err := h.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(newHash), claims.UserID); err != nil {
+	if _, err := h.db.Exec(`UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`, string(newHash), claims.UserID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update password"})
 		return
 	}
@@ -529,9 +540,16 @@ func (h *AuthHandler) UpdateUserStatus(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "不能禁用管理员账号"})
 		return
 	}
-	if _, err := h.db.Exec(`UPDATE users SET status = ? WHERE id = ?`, st, targetID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+	if st == "disabled" {
+		if _, err := h.db.Exec(`UPDATE users SET status = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`, st, targetID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+	} else {
+		if _, err := h.db.Exec(`UPDATE users SET status = ? WHERE id = ?`, st, targetID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "id": targetID, "status": st})
 }
@@ -549,8 +567,8 @@ func (h *AuthHandler) AdminResetPassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入新密码"})
 		return
 	}
-	if len(req.NewPassword) < 6 || len(req.NewPassword) > 128 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "密码长度须为 6~128 位"})
+	if len(req.NewPassword) < 6 || len(req.NewPassword) > 72 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "密码长度须为 6~72 字节"})
 		return
 	}
 	var username string
@@ -563,7 +581,7 @@ func (h *AuthHandler) AdminResetPassword(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "密码加密失败"})
 		return
 	}
-	if _, err := h.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(hash), targetID); err != nil {
+	if _, err := h.db.Exec(`UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`, string(hash), targetID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -591,7 +609,13 @@ func (h *AuthHandler) AdminDeleteUser(c *gin.Context) {
 		return
 	}
 
-	// Cascade cleanup across all modules (ignore missing table errors if a module is disabled)
+	tx, err := h.db.Begin()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
 	stmts := []struct {
 		q    string
 		args []any
@@ -605,22 +629,28 @@ func (h *AuthHandler) AdminDeleteUser(c *gin.Context) {
 		{`DELETE FROM devops_groups WHERE user_id = ?`, []any{targetID}},
 		{`DELETE FROM devops_prefs WHERE user_id = ?`, []any{targetID}},
 		{`DELETE FROM devops_devices WHERE user_id = ?`, []any{targetID}},
-		{`DELETE FROM blog_comments WHERE user_id = ?`, []any{targetID}},
-		{`DELETE FROM blog_notes WHERE user_id = ?`, []any{targetID}},
-		{`DELETE FROM blog_categories WHERE user_id = ?`, []any{targetID}},
+		{`DELETE FROM blog_comments WHERE user_id = ? OR note_slug IN (SELECT slug FROM blog_notes WHERE user_id = ? OR space = ?)`, []any{targetID, targetID, username}},
+		{`DELETE FROM blog_notes WHERE user_id = ? OR space = ?`, []any{targetID, username}},
+		{`DELETE FROM blog_categories WHERE user_id = ? OR space = ?`, []any{targetID, username}},
 		{`DELETE FROM blog_settings WHERE user_id = ? OR key = ? OR key = ?`, []any{targetID, "wall:" + strconv.FormatInt(targetID, 10), "quota:" + username}},
 		{`DELETE FROM skills WHERE user_id = ?`, []any{targetID}},
 	}
 	for _, s := range stmts {
-		_, _ = h.db.Exec(s.q, s.args...)
+		if _, err := tx.Exec(s.q, s.args...); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 	}
 
-	if _, err := h.db.Exec(`DELETE FROM users WHERE id = ?`, targetID); err != nil {
+	if _, err := tx.Exec(`DELETE FROM users WHERE id = ?`, targetID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	// Clean up user's isolated blog uploads directory
 	userUploadDir := filepath.Join(filepath.Dir(h.cfg.DBPath), "blog_uploads", strconv.FormatInt(targetID, 10))
 	_ = os.RemoveAll(userUploadDir)
 

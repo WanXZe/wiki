@@ -124,13 +124,28 @@ export function clearToken() {
   localStorage.removeItem("devhub_wall_config");
 }
 
+export class ApiError extends Error {
+  status: number;
+  data?: Record<string, unknown>;
+  constructor(message: string, status: number, data?: Record<string, unknown>) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.data = data;
+  }
+}
+
 export async function apiFetch<T>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
   const token = getToken();
   const headers = new Headers(options.headers);
-  if (!headers.has("Content-Type") && options.body) {
+  const isRawBinaryBody =
+    typeof FormData !== "undefined" && options.body instanceof FormData ||
+    typeof Blob !== "undefined" && options.body instanceof Blob ||
+    typeof URLSearchParams !== "undefined" && options.body instanceof URLSearchParams;
+  if (!headers.has("Content-Type") && options.body && !isRawBinaryBody) {
     headers.set("Content-Type", "application/json");
   }
   if (token) {
@@ -145,15 +160,22 @@ export async function apiFetch<T>(
 
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let parsedData: Record<string, unknown> | undefined;
     try {
       const data = await res.json();
-      if (data?.error) msg = data.error;
+      parsedData = data;
+      if (data?.error) msg = String(data.error);
     } catch {
       // ignore json parse failure
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status, parsedData);
   }
-  return res.json();
+  if (res.status === 204) {
+    return {} as T;
+  }
+  const text = await res.text();
+  if (!text) return {} as T;
+  return JSON.parse(text) as T;
 }
 
 export function formatBytes(bytes: number): string {

@@ -6,26 +6,56 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
 
+var extraRestrictedCIDRs []*net.IPNet
+
+func init() {
+	for _, cidr := range []string{
+		"0.0.0.0/8",       // "This" network (routes to localhost on Linux)
+		"100.64.0.0/10",   // CGNAT & Alibaba Cloud metadata (100.100.100.200)
+		"192.0.0.0/24",    // IETF Protocol Assignments
+		"198.18.0.0/15",   // Benchmarking
+		"240.0.0.0/4",     // Reserved
+		"255.255.255.255/32",
+		"64:ff9b::/96",    // NAT64
+	} {
+		if _, ipNet, err := net.ParseCIDR(cidr); err == nil {
+			extraRestrictedCIDRs = append(extraRestrictedCIDRs, ipNet)
+		}
+	}
+}
+
+var reAltIPv4Notation = regexp.MustCompile(`^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+(?:\.[0-9]+){0,2})$`)
+
 func isRestrictedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	return ip.IsLoopback() ||
+	if ip.IsLoopback() ||
 		ip.IsPrivate() ||
 		ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() ||
 		ip.IsMulticast() ||
-		ip.IsUnspecified()
+		ip.IsUnspecified() {
+		return true
+	}
+	for _, n := range extraRestrictedCIDRs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
-// isRestrictedHost blocks loopback, RFC1918 private networks, IPv6 ULA, link-local (including cloud metadata 169.254.169.254),
-// and hostnames resolving to any restricted IP. Used to prevent SSRF by non-admin users.
+// isRestrictedHost blocks loopback, RFC1918 private networks, CGNAT/Alibaba metadata (100.64.0.0/10),
+// IPv6 ULA/zone-IDs, link-local (169.254.169.254), alternate IPv4 encodings (127.1, 0x7f000001, 2130706433),
+// and hostnames resolving to any restricted IP (or failing to resolve). Used to prevent SSRF by non-admin users.
 func isRestrictedHost(rawHost string) bool {
 	h := strings.ToLower(strings.TrimSpace(rawHost))
 	if h == "" {
@@ -35,17 +65,24 @@ func isRestrictedHost(rawHost string) bool {
 		h = hostOnly
 	}
 	h = strings.Trim(h, "[]")
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+	// Strip IPv6 zone identifier (e.g. fe80::1%eth0) before ParseIP
+	if pct := strings.IndexByte(h, '%'); pct >= 0 {
+		h = h[:pct]
+	}
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
 		return isRestrictedIP(ip)
 	}
+	// Block non-canonical IPv4 encodings (decimal/hex/octal/shorthand like 127.1, 2130706433, 0x7f000001)
+	if reAltIPv4Notation.MatchString(h) {
+		return true
+	}
 	ips, err := net.LookupIP(h)
 	if err != nil || len(ips) == 0 {
-		// Cannot resolve: do not block public typo hostnames at save time,
-		// dial time will fail safely if unresolvable.
-		return false
+		// Fail closed on unresolvable hostnames to prevent alternate encoding / DNS bypasses
+		return true
 	}
 	for _, ip := range ips {
 		if isRestrictedIP(ip) {
@@ -72,9 +109,10 @@ func validateProxyJSONForUser(raw string, isAdmin bool) bool {
 	}
 	var pcfg ProxyConfig
 	if err := json.Unmarshal([]byte(raw), &pcfg); err != nil {
-		return true
+		return false
 	}
-	if strings.TrimSpace(pcfg.Host) != "" && isRestrictedHost(pcfg.Host) {
+	host, _ := pcfg.resolvedHostPort()
+	if host != "" && isRestrictedHost(host) {
 		return false
 	}
 	return true

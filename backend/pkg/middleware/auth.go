@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -11,17 +12,23 @@ import (
 )
 
 type Claims struct {
-	UserID   int64  `json:"uid"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
+	UserID       int64  `json:"uid"`
+	Username     string `json:"username"`
+	Role         string `json:"role"`
+	TokenVersion int    `json:"tv,omitempty"`
 	jwt.RegisteredClaims
 }
 
-func GenerateToken(secret string, userID int64, username, role string) (string, error) {
+func GenerateToken(secret string, userID int64, username, role string, tokenVersion ...int) (string, error) {
+	tv := 1
+	if len(tokenVersion) > 0 && tokenVersion[0] > 0 {
+		tv = tokenVersion[0]
+	}
 	claims := Claims{
-		UserID:   userID,
-		Username: username,
-		Role:     role,
+		UserID:       userID,
+		Username:     username,
+		Role:         role,
+		TokenVersion: tv,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(7 * 24 * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
@@ -32,9 +39,14 @@ func GenerateToken(secret string, userID int64, username, role string) (string, 
 }
 
 func ParseToken(secret, tokenStr string) (*Claims, error) {
-	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (any, error) {
-		return []byte(secret), nil
-	})
+	token, err := jwt.ParseWithClaims(
+		tokenStr,
+		&Claims{},
+		func(t *jwt.Token) (any, error) {
+			return []byte(secret), nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -44,13 +56,26 @@ func ParseToken(secret, tokenStr string) (*Claims, error) {
 	return nil, jwt.ErrTokenInvalidClaims
 }
 
-func extractToken(c *gin.Context) string {
+func allowQueryToken(c *gin.Context) bool {
+	if strings.EqualFold(c.GetHeader("Upgrade"), "websocket") {
+		return true
+	}
+	p := c.Request.URL.Path
+	// Only allow ?token= on EventSource/SSE and direct file download routes where browsers cannot send Authorization headers
+	return strings.HasSuffix(p, "/net/ping") ||
+		strings.HasSuffix(p, "/files/download") ||
+		strings.Contains(p, "/ws/")
+}
+
+func ExtractToken(c *gin.Context) string {
 	authHeader := c.GetHeader("Authorization")
 	if strings.HasPrefix(authHeader, "Bearer ") {
 		return strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
 	}
-	if q := strings.TrimSpace(c.Query("token")); q != "" {
-		return q
+	if allowQueryToken(c) {
+		if q := strings.TrimSpace(c.Query("token")); q != "" {
+			return q
+		}
 	}
 	if cookie, err := c.Cookie("hub_token"); err == nil && cookie != "" {
 		return cookie
@@ -63,12 +88,26 @@ func verifyActiveUser(db *sql.DB, claims *Claims) (int, string, bool) {
 		return 0, "", true
 	}
 	var role, status string
-	err := db.QueryRow(`SELECT role, status FROM users WHERE id = ?`, claims.UserID).Scan(&role, &status)
+	var tokenVersion int
+	err := db.QueryRow(`SELECT role, status, COALESCE(token_version, 1) FROM users WHERE id = ?`, claims.UserID).Scan(&role, &status, &tokenVersion)
 	if err != nil {
-		return http.StatusUnauthorized, "账号不存在或已被删除", false
+		if errors.Is(err, sql.ErrNoRows) {
+			return http.StatusUnauthorized, "账号不存在或已被删除", false
+		}
+		return http.StatusInternalServerError, "校验账号状态失败，请稍后重试", false
 	}
 	if status == "disabled" {
 		return http.StatusForbidden, "该账号已被管理员禁用", false
+	}
+	if tokenVersion <= 0 {
+		tokenVersion = 1
+	}
+	claimTV := claims.TokenVersion
+	if claimTV <= 0 {
+		claimTV = 1
+	}
+	if claimTV != tokenVersion {
+		return http.StatusUnauthorized, "登录状态已失效，请重新登录", false
 	}
 	claims.Role = role
 	return 0, "", true
@@ -80,7 +119,7 @@ func RequireAuth(secret string, db ...*sql.DB) gin.HandlerFunc {
 		conn = db[0]
 	}
 	return func(c *gin.Context) {
-		tokenStr := extractToken(c)
+		tokenStr := ExtractToken(c)
 		if tokenStr == "" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
@@ -105,7 +144,7 @@ func OptionalAuth(secret string, db ...*sql.DB) gin.HandlerFunc {
 		conn = db[0]
 	}
 	return func(c *gin.Context) {
-		if tokenStr := extractToken(c); tokenStr != "" {
+		if tokenStr := ExtractToken(c); tokenStr != "" {
 			if claims, err := ParseToken(secret, tokenStr); err == nil {
 				if _, _, ok := verifyActiveUser(conn, claims); ok {
 					c.Set("user", claims)
@@ -141,9 +180,4 @@ func RequireAdmin() gin.HandlerFunc {
 		}
 		c.Next()
 	}
-}
-
-func IsAuthenticated(c *gin.Context) bool {
-	_, ok := CurrentUser(c)
-	return ok
 }

@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,7 +35,29 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	r := gin.Default()
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(gin.LoggerWithFormatter(func(param gin.LogFormatterParams) string {
+		cleanPath := param.Path
+		if idx := strings.Index(cleanPath, "?"); idx >= 0 {
+			if q, err := url.ParseQuery(cleanPath[idx+1:]); err == nil {
+				for _, sensitive := range []string{"token", "access_token", "jwt", "password", "secret", "key"} {
+					if q.Has(sensitive) {
+						q.Set(sensitive, "***")
+					}
+				}
+				cleanPath = cleanPath[:idx+1] + q.Encode()
+			}
+		}
+		return fmt.Sprintf("[GIN] %s | %3d | %13v | %15s | %-7s %q\n",
+			param.TimeStamp.Format("2006/01/02 - 15:04:05"),
+			param.StatusCode,
+			param.Latency,
+			param.ClientIP,
+			param.Method,
+			cleanPath,
+		)
+	}))
 	r.Use(func(c *gin.Context) {
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("X-Frame-Options", "SAMEORIGIN")
@@ -58,7 +83,7 @@ func main() {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "time": time.Now().UTC()})
 	})
 	api.GET("/auth/config", authH.AuthConfig)
-	api.POST("/auth/otp/send", middleware.RateLimitByIP(15, 15*time.Minute), authH.SendOTP)
+	api.POST("/auth/otp/send", middleware.RateLimitByIP(15, 15*time.Minute), middleware.OptionalAuth(cfg.JWTSecret, conn), authH.SendOTP)
 	api.POST("/auth/login", middleware.RateLimitByIP(20, 5*time.Minute), authH.Login)
 	api.POST("/auth/register", middleware.RateLimitByIP(10, 15*time.Minute), authH.Register)
 	api.POST("/auth/reset-password", middleware.RateLimitByIP(10, 15*time.Minute), authH.ResetPasswordByOTP)
@@ -69,8 +94,8 @@ func main() {
 	user := api.Group("")
 	user.Use(middleware.RequireAuth(cfg.JWTSecret, conn))
 	user.GET("/auth/me", authH.Me)
-	user.POST("/auth/password", authH.ChangePassword)
-	user.POST("/auth/email", authH.BindEmail)
+	user.POST("/auth/password", middleware.RateLimitByIP(10, 15*time.Minute), authH.ChangePassword)
+	user.POST("/auth/email", middleware.RateLimitByIP(10, 15*time.Minute), authH.BindEmail)
 
 	admin := api.Group("")
 	admin.Use(middleware.RequireAuth(cfg.JWTSecret, conn), middleware.RequireAdmin())

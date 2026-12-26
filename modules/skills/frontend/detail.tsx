@@ -19,9 +19,19 @@ export default function SkillDetailPage({
 
   useEffect(() => {
     if (!slug) return;
-    apiFetch<Skill>(`/api/skills/${slug}`)
-      .then(setSkill)
-      .catch((e) => setError(e.message || "加载失败"));
+    let cancelled = false;
+    setError("");
+    setSkill(null);
+    apiFetch<Skill>(`/api/skills/${encodeURIComponent(slug)}`)
+      .then((res) => {
+        if (!cancelled) setSkill(res);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e.message || "加载失败");
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [slug]);
 
   function downloadMd() {
@@ -31,8 +41,12 @@ export default function SkillDetailPage({
     const a = document.createElement("a");
     a.href = url;
     a.download = `${skill.slug}.md`;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+      a.remove();
+    }, 100);
   }
 
   if (error) {
@@ -54,7 +68,8 @@ export default function SkillDetailPage({
     );
   }
 
-  const rawUrl = `${API_BASE}/api/raw/skills/${skill.slug}`;
+  const origin = API_BASE || (typeof window !== "undefined" ? window.location.origin : "");
+  const rawUrl = `${origin}/api/raw/skills/${encodeURIComponent(skill.slug)}`;
 
   return (
     <div className="w-full space-y-5">
@@ -110,8 +125,19 @@ export default function SkillDetailPage({
         </div>
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--input-bg)] px-3 py-2 font-mono text-xs text-[var(--text)]">
-          <span className="truncate">curl -fsSL {rawUrl} -o SKILL.md</span>
-          <CopyButton text={`curl -fsSL ${rawUrl} -o SKILL.md`} label="复制命令" />
+          <span className="truncate">
+            {skill.is_public
+              ? `curl -fsSL "${rawUrl}" -o SKILL.md`
+              : `curl -fsSL -H "Authorization: Bearer <TOKEN>" "${rawUrl}" -o SKILL.md`}
+          </span>
+          <CopyButton
+            text={
+              skill.is_public
+                ? `curl -fsSL "${rawUrl}" -o SKILL.md`
+                : `curl -fsSL -H "Authorization: Bearer <TOKEN>" "${rawUrl}" -o SKILL.md`
+            }
+            label="复制命令"
+          />
         </div>
       </div>
 

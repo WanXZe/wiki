@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   CheckCircle2,
@@ -188,19 +188,16 @@ export default function DevOpsDevicesPage() {
   const [importing, setImporting] = useState(false);
 
   const loadAllAssets = useCallback(async () => {
-    try {
-      const [devRes, grpRes, credRes] = await Promise.all([
-        apiFetch<{ items: ExtendedDevice[] }>("/api/devops/devices"),
-        apiFetch<{ items: AssetGroup[] }>("/api/devops/groups"),
-        apiFetch<{ items: CredentialItem[] }>("/api/devops/credentials"),
-      ]);
-      setDevices(devRes.items || []);
-      setGroups(grpRes.items || []);
-      setCredentials(credRes.items || []);
-    } catch {
-      /* ignore */
-    }
-  }, []);
+    const [devRes, grpRes, credRes] = await Promise.allSettled([
+      apiFetch<{ items: ExtendedDevice[] }>("/api/devops/devices"),
+      apiFetch<{ items: AssetGroup[] }>("/api/devops/groups"),
+      apiFetch<{ items: CredentialItem[] }>("/api/devops/credentials"),
+    ]);
+    if (devRes.status === "fulfilled") setDevices(devRes.value.items || []);
+    else showToast("加载设备列表失败：" + (devRes.reason instanceof Error ? devRes.reason.message : "网络错误"));
+    if (grpRes.status === "fulfilled") setGroups(grpRes.value.items || []);
+    if (credRes.status === "fulfilled") setCredentials(credRes.value.items || []);
+  }, [showToast]);
 
   const runBatchInspect = useCallback(async () => {
     setInspecting(true);
@@ -219,7 +216,10 @@ export default function DevOpsDevicesPage() {
     }
   }, [showToast]);
 
+  const metricsReqSeqRef = useRef(0);
+
   const loadMetrics = useCallback(async () => {
+    const seq = ++metricsReqSeqRef.current;
     const selectingLocal = Boolean(selectedDevice.is_local || selectedDevice.id === 0);
     if (selectingLocal && !isAdmin) {
       setMetrics(null);
@@ -233,20 +233,25 @@ export default function DevOpsDevicesPage() {
         ? "/api/devops/metrics/local"
         : `/api/devops/devices/${selectedDevice.id}/metrics`;
       const data = await apiFetch<DeviceMetrics>(url);
+      if (seq !== metricsReqSeqRef.current) return;
       setMetrics(data);
     } catch (err) {
+      if (seq !== metricsReqSeqRef.current) return;
       setMetricsErr(err instanceof Error ? err.message : "指标采集失败");
     } finally {
-      setRefreshing(false);
+      if (seq === metricsReqSeqRef.current) {
+        setRefreshing(false);
+      }
     }
   }, [selectedDevice, isAdmin]);
 
-  // For non-admin users, automatically switch away from Localhost to their first remote server
+  // For non-admin users, automatically switch away from Localhost to their first remote server (wait for currentUser)
   useEffect(() => {
+    if (!currentUser) return;
     if (!isAdmin && (selectedDevice.is_local || selectedDevice.id === 0) && devices.length > 0) {
       setSelectedDevice(devices[0]);
     }
-  }, [isAdmin, selectedDevice.is_local, selectedDevice.id, devices, setSelectedDevice]);
+  }, [currentUser, isAdmin, selectedDevice.is_local, selectedDevice.id, devices, setSelectedDevice]);
 
   useEffect(() => {
     loadAllAssets();
@@ -256,9 +261,13 @@ export default function DevOpsDevicesPage() {
   useEffect(() => {
     if (activeView !== "assets") return;
     if (!isAdmin && (selectedDevice.is_local || selectedDevice.id === 0)) return;
+    setMetrics(null);
     loadMetrics();
     const timer = setInterval(loadMetrics, 4000);
-    return () => clearInterval(timer);
+    return () => {
+      metricsReqSeqRef.current++;
+      clearInterval(timer);
+    };
   }, [loadMetrics, activeView, isAdmin, selectedDevice.is_local, selectedDevice.id]);
 
   const resetForm = () => {
@@ -305,7 +314,8 @@ export default function DevOpsDevicesPage() {
     try {
       const px = JSON.parse(d.proxy_json || "{}");
       setProxyType(px.type || "");
-      setProxyAddr(px.addr || "");
+      const formattedAddr = px.host && px.port ? `${px.host}:${px.port}` : px.addr || "";
+      setProxyAddr(formattedAddr);
       setProxyUser(px.username || "");
       setProxyPass(px.password || "");
     } catch {
@@ -313,9 +323,9 @@ export default function DevOpsDevicesPage() {
       setProxyAddr("");
     }
     try {
-      const kn = JSON.parse(d.knock_json || "[]") as { proto: string; port: number }[];
+      const kn = JSON.parse(d.knock_json || "[]") as { protocol?: string; proto?: string; port: number }[];
       setKnockStr(
-        Array.isArray(kn) ? kn.map((k) => `${k.proto || "tcp"}:${k.port}`).join(",") : ""
+        Array.isArray(kn) ? kn.map((k) => `${k.protocol || k.proto || "tcp"}:${k.port}`).join(",") : ""
       );
     } catch {
       setKnockStr("");
@@ -341,22 +351,37 @@ export default function DevOpsDevicesPage() {
         .map((tok) => {
           const [p1, p2] = tok.includes(":") ? tok.split(":") : ["tcp", tok];
           return {
-            proto: p1.toLowerCase() === "udp" ? "udp" : "tcp",
+            protocol: p1.toLowerCase() === "udp" ? "udp" : "tcp",
             port: Number(p2),
             delay_ms: 150,
           };
         })
         .filter((s) => s.port > 0 && s.port <= 65535);
 
-      const proxyObj =
-        proxyType && proxyAddr.trim()
-          ? {
-              type: proxyType,
-              addr: proxyAddr.trim(),
-              username: proxyUser.trim(),
-              password: proxyPass,
-            }
-          : {};
+      let proxyObj: Record<string, unknown> = {};
+      if (proxyType && proxyAddr.trim()) {
+        const rawAddr = proxyAddr.trim();
+        let pHost = rawAddr;
+        let pPort = proxyType === "socks5" ? 1080 : 8080;
+        const ipv6Match = rawAddr.match(/^\[([^\]]+)\]:(\d+)$/);
+        if (ipv6Match) {
+          pHost = ipv6Match[1];
+          pPort = Number(ipv6Match[2]);
+        } else {
+          const lastColon = rawAddr.lastIndexOf(":");
+          if (lastColon > 0) {
+            pHost = rawAddr.slice(0, lastColon);
+            pPort = Number(rawAddr.slice(lastColon + 1));
+          }
+        }
+        proxyObj = {
+          type: proxyType,
+          host: pHost,
+          port: pPort > 0 && pPort <= 65535 ? pPort : 1080,
+          username: proxyUser.trim(),
+          password: proxyPass,
+        };
+      }
 
       const payload = {
         name: name.trim(),

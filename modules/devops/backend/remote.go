@@ -91,6 +91,7 @@ type managedSSHSession struct {
 	session      *ssh.Session
 	stdin        io.WriteCloser
 	mu           sync.Mutex
+	writeMu      sync.Mutex
 	ws           *websocket.Conn
 	ring         []byte
 	keepAliveMin int
@@ -147,6 +148,9 @@ func (s *managedSSHSession) appendOutput(chunk []byte) {
 	if len(chunk) == 0 {
 		return
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	s.mu.Lock()
 	s.ring = append(s.ring, chunk...)
 	if len(s.ring) > maxRingBufferBytes {
@@ -161,6 +165,9 @@ func (s *managedSSHSession) appendOutput(chunk []byte) {
 }
 
 func (s *managedSSHSession) attach(ws *websocket.Conn, keepAliveMin int) (reattached bool) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	s.mu.Lock()
 	if s.idleTimer != nil {
 		s.idleTimer.Stop()
@@ -253,9 +260,11 @@ func (s *managedSSHSession) setKeepAlive(minutes int) {
 }
 
 func (s *managedSSHSession) close() {
+	s.writeMu.Lock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		s.writeMu.Unlock()
 		return
 	}
 	s.closed = true
@@ -271,6 +280,7 @@ func (s *managedSSHSession) close() {
 		_ = ws.WriteMessage(websocket.TextMessage, []byte("\r\n[SSH 会话已关闭]\r\n"))
 		_ = ws.Close()
 	}
+	s.writeMu.Unlock()
 	if s.stdin != nil {
 		_ = s.stdin.Close()
 	}

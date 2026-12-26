@@ -40,8 +40,21 @@ type activeTunnel struct {
 	activeConn atomic.Int64
 	bytesIn    atomic.Int64
 	bytesOut   atomic.Int64
+	errMu      sync.RWMutex
 	lastErr    string
 	stopOnce   sync.Once
+}
+
+func (a *activeTunnel) setErr(msg string) {
+	a.errMu.Lock()
+	a.lastErr = msg
+	a.errMu.Unlock()
+}
+
+func (a *activeTunnel) getErr() string {
+	a.errMu.RLock()
+	defer a.errMu.RUnlock()
+	return a.lastErr
 }
 
 func (a *activeTunnel) stop() {
@@ -77,6 +90,17 @@ func (m *tunnelManager) stop(id int64) {
 	m.mu.Unlock()
 	if a != nil {
 		a.stop()
+	}
+}
+
+func (m *tunnelManager) stopIfMatch(id int64, target *activeTunnel) {
+	m.mu.Lock()
+	if m.running[id] == target {
+		delete(m.running, id)
+	}
+	m.mu.Unlock()
+	if target != nil {
+		target.stop()
 	}
 }
 
@@ -200,7 +224,7 @@ func (h *handler) listTunnels(c *gin.Context) {
 				t.ActiveConn = act.activeConn.Load()
 				t.BytesIn = act.bytesIn.Load()
 				t.BytesOut = act.bytesOut.Load()
-				t.LastError = act.lastErr
+				t.LastError = act.getErr()
 			}
 			items = append(items, t)
 		}
@@ -307,7 +331,17 @@ func (h *handler) startTunnel(c *gin.Context) {
 
 	var ln net.Listener
 	switch t.Mode {
-	case "local", "dynamic":
+	case "local":
+		ln, err = net.Listen("tcp", t.LocalAddr)
+	case "dynamic":
+		// Unauthenticated SOCKS5 proxy must only bind to loopback
+		lHost, _, splitErr := net.SplitHostPort(t.LocalAddr)
+		ip := net.ParseIP(strings.Trim(lHost, "[]"))
+		if splitErr != nil || (lHost != "localhost" && (ip == nil || !ip.IsLoopback())) {
+			cleanup()
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Dynamic SOCKS5 隧道仅允许绑定回环地址（127.0.0.1 或 [::1]）"})
+			return
+		}
 		ln, err = net.Listen("tcp", t.LocalAddr)
 	case "remote":
 		ln, err = sshClient.Listen("tcp", t.RemoteAddr)
@@ -322,11 +356,11 @@ func (h *handler) startTunnel(c *gin.Context) {
 	h.tunnels.put(t.ID, act)
 
 	go func() {
-		defer h.tunnels.stop(t.ID)
+		defer h.tunnels.stopIfMatch(t.ID, act)
 		for {
 			inConn, err := ln.Accept()
 			if err != nil {
-				act.lastErr = err.Error()
+				act.setErr(err.Error())
 				return
 			}
 			switch t.Mode {
@@ -334,7 +368,7 @@ func (h *handler) startTunnel(c *gin.Context) {
 				go func(local net.Conn) {
 					remote, err := sshClient.Dial("tcp", t.RemoteAddr)
 					if err != nil {
-						act.lastErr = err.Error()
+						act.setErr(err.Error())
 						_ = local.Close()
 						return
 					}
@@ -344,7 +378,7 @@ func (h *handler) startTunnel(c *gin.Context) {
 				go func(remote net.Conn) {
 					local, err := net.DialTimeout("tcp", t.LocalAddr, 6*time.Second)
 					if err != nil {
-						act.lastErr = err.Error()
+						act.setErr(err.Error())
 						_ = remote.Close()
 						return
 					}

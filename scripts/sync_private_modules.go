@@ -101,10 +101,11 @@ func discoverPrivateModules(modulesDir string) []privMod {
 
 func shouldSkipFile(name string) bool {
 	lower := strings.ToLower(name)
-	if lower == ".ds_store" || lower == "thumbs.db" || lower == "node_modules" || lower == ".next" || lower == ".git" {
+	if lower == ".ds_store" || lower == "thumbs.db" || lower == "node_modules" || lower == ".next" || lower == ".git" ||
+		lower == ".env" || strings.HasPrefix(lower, ".env.") || lower == ".vault_key" || lower == ".jwt_secret" {
 		return true
 	}
-	for _, suffix := range []string{".db", ".db-wal", ".db-shm", ".exe"} {
+	for _, suffix := range []string{".db", ".db-wal", ".db-shm", ".exe", ".key", ".pem"} {
 		if strings.HasSuffix(lower, suffix) {
 			return true
 		}
@@ -182,9 +183,16 @@ func pushPrivateModules(root, repo, branch, message string) error {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	// Clone existing remote if non-empty; otherwise init a fresh repo on target branch
-	if out, err := runGit(tmpDir, "clone", "--branch", branch, "--single-branch", repo, "."); err != nil {
-		_ = out
+	// Check remote branch state via ls-remote before deciding clone vs fresh init
+	lsOut, lsErr := runGit(tmpDir, "ls-remote", "--heads", repo, branch)
+	if lsErr != nil {
+		return fmt.Errorf("无法访问私有模块仓库 %s: %v (%s)", repo, lsErr, strings.TrimSpace(lsOut))
+	}
+	if strings.TrimSpace(lsOut) != "" {
+		if out, err := runGit(tmpDir, "clone", "--branch", branch, "--single-branch", repo, "."); err != nil {
+			return fmt.Errorf("git clone failed: %v (%s)", err, strings.TrimSpace(out))
+		}
+	} else {
 		if _, err := runGit(tmpDir, "init", "-b", branch); err != nil {
 			return fmt.Errorf("git init failed: %w", err)
 		}
@@ -268,12 +276,30 @@ func pullPrivateModules(root, repo, branch string) error {
 
 	var pulled []string
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || strings.HasPrefix(e.Name(), "_") {
 			continue
 		}
+		srcDir := filepath.Join(srcModules, e.Name())
+		// Validate pulled module explicitly declares visibility="private" before touching local modules/
+		rawManifest, err := os.ReadFile(filepath.Join(srcDir, "module.json"))
+		if err != nil {
+			return fmt.Errorf("拒绝拉取 %s：缺少 module.json", e.Name())
+		}
+		rawManifest = bytes.TrimPrefix(rawManifest, []byte{0xEF, 0xBB, 0xBF})
+		var m minimalManifest
+		if err := json.Unmarshal(rawManifest, &m); err != nil || !strings.EqualFold(strings.TrimSpace(m.Visibility), "private") {
+			return fmt.Errorf("拒绝覆盖 %s：远端 module.json 未声明 visibility=\"private\"", e.Name())
+		}
 		dst := filepath.Join(root, "modules", e.Name())
+		if existingRaw, err := os.ReadFile(filepath.Join(dst, "module.json")); err == nil {
+			existingRaw = bytes.TrimPrefix(existingRaw, []byte{0xEF, 0xBB, 0xBF})
+			var existingM minimalManifest
+			if json.Unmarshal(existingRaw, &existingM) == nil && !strings.EqualFold(strings.TrimSpace(existingM.Visibility), "private") {
+				return fmt.Errorf("拒绝覆盖本地非私有模块 modules/%s (visibility=%q)", e.Name(), existingM.Visibility)
+			}
+		}
 		_ = os.RemoveAll(dst)
-		if err := copyDir(filepath.Join(srcModules, e.Name()), dst); err != nil {
+		if err := copyDir(srcDir, dst); err != nil {
 			return fmt.Errorf("restore module %s: %w", e.Name(), err)
 		}
 		pulled = append(pulled, e.Name())

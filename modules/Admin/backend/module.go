@@ -132,7 +132,7 @@ func (h *adminHandler) usersDetail(c *gin.Context) {
 	// Populate per-user stats AFTER closing rows (SQLite MaxOpenConns(1) safety)
 	for i := range items {
 		u := &items[i]
-		u.NotesCount = h.queryInt(`SELECT COUNT(*) FROM blog_notes WHERE user_id = ?`, u.ID)
+		u.NotesCount = h.queryInt(`SELECT COUNT(*) FROM blog_notes WHERE space = ?`, u.Username)
 		u.SkillsCount = h.queryInt(`SELECT COUNT(*) FROM skills WHERE user_id = ?`, u.ID)
 		u.DevicesCount = h.queryInt(`SELECT COUNT(*) FROM devops_devices WHERE user_id = ?`, u.ID)
 

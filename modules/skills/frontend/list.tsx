@@ -182,9 +182,13 @@ export default function SkillsUnifiedPage() {
 
   async function removeSkill(s: Skill) {
     if (!window.confirm(`确定删除 Skill「${s.name}」吗？`)) return;
-    await apiFetch(`/api/skills/${s.id}`, { method: "DELETE" });
-    showToast("Skill 已删除");
-    await load();
+    try {
+      await apiFetch(`/api/skills/${s.id}`, { method: "DELETE" });
+      showToast("Skill 已删除");
+      await load();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "删除失败");
+    }
   }
 
   return (
@@ -331,7 +335,13 @@ export default function SkillsUnifiedPage() {
           </div>
         ) : (
           filtered.map((skill) => {
-            const rawUrl = `${API_BASE}/api/raw/skills/${skill.slug}`;
+            const encodedSlug = encodeURIComponent(skill.slug);
+            const origin =
+              API_BASE || (typeof window !== "undefined" ? window.location.origin : "");
+            const rawUrl = `${origin}/api/raw/skills/${encodedSlug}`;
+            const curlCmd = skill.is_public
+              ? `curl -fsSL "${rawUrl}"`
+              : `curl -fsSL -H "Authorization: Bearer <YOUR_TOKEN>" "${rawUrl}"`;
             return (
               <div
                 key={skill.id}
@@ -340,7 +350,7 @@ export default function SkillsUnifiedPage() {
                 <div>
                   <div className="flex items-start justify-between gap-2">
                     <Link
-                      href={`/skills/${skill.slug}`}
+                      href={`/skills/${encodedSlug}`}
                       className="text-base font-semibold text-[var(--text-strong)] hover:text-[var(--accent-text)]"
                     >
                       {skill.name}
@@ -383,13 +393,13 @@ export default function SkillsUnifiedPage() {
 
                   <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3">
                     <Link
-                      href={`/skills/${skill.slug}`}
+                      href={`/skills/${encodedSlug}`}
                       className="rounded-md bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium text-[var(--text)] hover:opacity-85"
                     >
                       详情
                     </Link>
                     <CopyButton text={skill.content} label="复制" />
-                    <CopyButton text={`curl -fsSL ${rawUrl}`} label="curl" />
+                    <CopyButton text={curlCmd} label="curl" />
                     <a
                       href={rawUrl}
                       target="_blank"

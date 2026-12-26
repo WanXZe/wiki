@@ -180,7 +180,10 @@ func normalizeIP(raw string) string {
 		ip = host
 	}
 	ip = strings.TrimPrefix(ip, "::ffff:")
-	if ip == "::1" || ip == "" {
+	if ip == "" {
+		return ""
+	}
+	if ip == "::1" {
 		return "127.0.0.1"
 	}
 	return ip
@@ -190,10 +193,32 @@ func extractClientIP(c *gin.Context) string {
 	return middleware.TrustedClientIP(c)
 }
 
+func sanitizeURIQuery(rawURI string) string {
+	idx := strings.IndexByte(rawURI, '?')
+	if idx < 0 {
+		return rawURI
+	}
+	q, err := url.ParseQuery(rawURI[idx+1:])
+	if err != nil {
+		return rawURI[:idx]
+	}
+	changed := false
+	for _, key := range []string{"token", "access_token", "jwt", "password", "secret", "key"} {
+		if q.Has(key) {
+			q.Set(key, "***")
+			changed = true
+		}
+	}
+	if !changed {
+		return rawURI
+	}
+	return rawURI[:idx+1] + q.Encode()
+}
+
 func buildFullRequestURL(c *gin.Context) string {
 	scheme := "http"
-	if proto := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")); proto != "" {
-		scheme = strings.Split(proto, ",")[0]
+	if proto := strings.ToLower(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Proto"), ",")[0])); proto == "http" || proto == "https" {
+		scheme = proto
 	} else if c.Request.TLS != nil {
 		scheme = "https"
 	}
@@ -201,7 +226,7 @@ func buildFullRequestURL(c *gin.Context) string {
 	if host == "" {
 		host = "localhost:8080"
 	}
-	return fmt.Sprintf("%s://%s%s", scheme, host, c.Request.URL.RequestURI())
+	return fmt.Sprintf("%s://%s%s", scheme, host, sanitizeURIQuery(c.Request.URL.RequestURI()))
 }
 
 func isPrivateIP(ipStr string) (bool, string) {
@@ -308,19 +333,23 @@ func (tm *trafficManager) checkBan(deviceID int64, ip string) (IPBanItem, bool) 
 
 func (tm *trafficManager) listActiveBans(deviceID int64) []IPBanItem {
 	now := time.Now().UTC()
-	tm.banMu.Lock()
-	defer tm.banMu.Unlock()
+	var expired []string
 	out := make([]IPBanItem, 0)
+	tm.banMu.Lock()
 	for key, b := range tm.bans {
 		if b.DeviceID != deviceID {
 			continue
 		}
 		if b.ExpiresAt != nil && b.ExpiresAt.Before(now) {
 			delete(tm.bans, key)
-			_, _ = tm.db.Exec(`DELETE FROM devops_traffic_bans WHERE device_id = ? AND ip = ?`, deviceID, b.IP)
+			expired = append(expired, b.IP)
 			continue
 		}
 		out = append(out, b)
+	}
+	tm.banMu.Unlock()
+	for _, ip := range expired {
+		_, _ = tm.db.Exec(`DELETE FROM devops_traffic_bans WHERE device_id = ? AND ip = ?`, deviceID, ip)
 	}
 	return out
 }
@@ -330,10 +359,8 @@ func collectHeadersMap(h http.Header) map[string]string {
 	for k, vals := range h {
 		joined := strings.Join(vals, ", ")
 		low := strings.ToLower(k)
-		if low == "authorization" && len(joined) > 20 {
-			joined = joined[:14] + "••••••" + joined[len(joined)-6:]
-		} else if low == "cookie" && len(joined) > 64 {
-			joined = joined[:48] + "••••••"
+		if low == "authorization" || low == "proxy-authorization" || low == "cookie" || low == "set-cookie" {
+			joined = "[REDACTED]"
 		}
 		out[k] = joined
 	}
@@ -683,20 +710,29 @@ func (h *handler) exportTrafficLogs(c *gin.Context) {
 	_, _ = c.Writer.Write([]byte{0xEF, 0xBB, 0xBF})
 	w := csv.NewWriter(c.Writer)
 	_ = w.Write([]string{"ID", "设备ID", "时间", "请求IP", "国家/地区码", "IP物理地址", "方法", "完整请求URL", "访问状态", "耗时(ms)", "请求头(Headers JSON)"})
+	csvSafe := func(s string) string {
+		if len(s) > 0 {
+			switch s[0] {
+			case '=', '+', '-', '@', '\t', '\r':
+				return "'" + s
+			}
+		}
+		return s
+	}
 	for _, it := range items {
 		hb, _ := json.Marshal(it.Headers)
 		_ = w.Write([]string{
 			strconv.FormatInt(it.ID, 10),
 			strconv.FormatInt(it.DeviceID, 10),
 			it.CreatedAt.Local().Format("2006-01-02 15:04:05"),
-			it.IP,
-			it.CountryCode,
-			it.GeoLocation,
-			it.Method,
-			it.URL,
+			csvSafe(it.IP),
+			csvSafe(it.CountryCode),
+			csvSafe(it.GeoLocation),
+			csvSafe(it.Method),
+			csvSafe(it.URL),
 			strconv.Itoa(it.Status),
 			strconv.FormatInt(it.LatencyMs, 10),
-			string(hb),
+			csvSafe(string(hb)),
 		})
 	}
 	w.Flush()
@@ -712,14 +748,36 @@ func (h *handler) listIPBans(c *gin.Context) {
 }
 
 func (h *handler) applyRemoteIPBan(dev *Device, ip string, ban bool) error {
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return fmt.Errorf("无效 IP: %s", ip)
+	}
+	iptCmd := "iptables"
+	fam := "ipv4"
+	if parsed.To4() == nil {
+		iptCmd = "ip6tables"
+		fam = "ipv6"
+	}
 	var cmd string
 	if ban {
-		cmd = fmt.Sprintf(`sh -c 'if command -v ufw >/dev/null 2>&1; then ufw insert 1 deny from %s; elif command -v iptables >/dev/null 2>&1; then iptables -C INPUT -s %s -j DROP 2>/dev/null || iptables -I INPUT -s %s -j DROP; fi'`, ip, ip, ip)
+		cmd = fmt.Sprintf(
+			`sh -c 'if command -v ufw >/dev/null 2>&1; then ufw insert 1 deny from %s; elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then firewall-cmd --add-rich-rule="rule family=%s source address=%s drop"; elif command -v %s >/dev/null 2>&1; then %s -C INPUT -s %s -j DROP 2>/dev/null || %s -I INPUT -s %s -j DROP; else echo "__NO_FW__"; exit 1; fi'`,
+			ip, fam, ip, iptCmd, iptCmd, ip, iptCmd, ip,
+		)
 	} else {
-		cmd = fmt.Sprintf(`sh -c 'if command -v ufw >/dev/null 2>&1; then ufw delete deny from %s 2>/dev/null; elif command -v iptables >/dev/null 2>&1; then iptables -D INPUT -s %s -j DROP 2>/dev/null; fi; true'`, ip, ip)
+		cmd = fmt.Sprintf(
+			`sh -c 'if command -v ufw >/dev/null 2>&1; then ufw delete deny from %s 2>/dev/null; elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then firewall-cmd --remove-rich-rule="rule family=%s source address=%s drop" 2>/dev/null; elif command -v %s >/dev/null 2>&1; then %s -D INPUT -s %s -j DROP 2>/dev/null; fi; true'`,
+			ip, fam, ip, iptCmd, iptCmd, ip,
+		)
 	}
-	_, err := h.runSSHCommandAdv(dev, cmd, 10*time.Second)
-	return err
+	out, err := h.runSSHCommandAdv(dev, cmd, 10*time.Second)
+	if err != nil {
+		if strings.Contains(out, "__NO_FW__") {
+			return fmt.Errorf("远端未检测到可用防火墙工具（ufw/firewalld/%s）", iptCmd)
+		}
+		return err
+	}
+	return nil
 }
 
 func (h *handler) banIP(c *gin.Context) {

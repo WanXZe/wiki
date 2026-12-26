@@ -37,7 +37,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { API_BASE } from "@/lib/api";
+import { API_BASE, getToken } from "@/lib/api";
 import { MODULES, type ModuleNode, type SubNavItem } from "@/generated/modules";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { useWorkspace } from "@/lib/workspace-context";
@@ -112,14 +112,20 @@ export function Sidebar() {
     if (activeMod) {
       setExpandedMods((prev) => ({ ...prev, [activeMod.id]: true }));
     }
-    // Silent traffic beacon for page route visits (full URL, skip traffic page itself)
-    if (pathname && !pathname.startsWith("/devops/traffic") && typeof window !== "undefined") {
-      fetch(`${API_BASE}/api/devops/traffic/beacon`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: window.location.href, status: 200 }),
-        keepalive: true,
-      }).catch(() => {});
+    // Silent traffic beacon for page route visits (only when logged in, carries Bearer token)
+    if (pathname && !pathname.startsWith("/devops/traffic") && !pathname.startsWith("/login") && typeof window !== "undefined") {
+      const token = getToken();
+      if (token) {
+        fetch(`${API_BASE}/api/devops/traffic/beacon`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ url: window.location.href, status: 200 }),
+          keepalive: true,
+        }).catch(() => {});
+      }
     }
   }, [pathname]);
 

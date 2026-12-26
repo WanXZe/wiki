@@ -929,6 +929,10 @@ func (h *handler) getPrefs(c *gin.Context) {
 		return
 	}
 	key := strings.TrimSpace(c.DefaultQuery("key", "terminal"))
+	if strings.EqualFold(key, "applock") {
+		c.JSON(http.StatusForbidden, gin.H{"error": "保留配置键不可直接读取"})
+		return
+	}
 	var raw string
 	if err := h.db.QueryRow(`SELECT value FROM devops_prefs WHERE user_id = ? AND key = ?`, claims.UserID, key).Scan(&raw); err != nil {
 		c.JSON(http.StatusOK, gin.H{"key": key, "value": nil})
@@ -955,11 +959,16 @@ func (h *handler) savePrefs(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	cleanKey := strings.TrimSpace(req.Key)
+	if strings.EqualFold(cleanKey, "applock") {
+		c.JSON(http.StatusForbidden, gin.H{"error": "请通过专用应用锁接口设置 PIN"})
+		return
+	}
 	b, _ := json.Marshal(req.Value)
 	_, err := h.db.Exec(`
 		INSERT INTO devops_prefs (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
-		claims.UserID, strings.TrimSpace(req.Key), string(b), time.Now().UTC(),
+		claims.UserID, cleanKey, string(b), time.Now().UTC(),
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

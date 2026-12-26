@@ -10,13 +10,18 @@ export function WallpaperLayer() {
   // Sync saved wallpaper config from backend once authenticated
   useEffect(() => {
     if (!currentUser) return;
+    let cancelled = false;
     apiFetch<{ wall?: Partial<typeof wall> }>("/api/blog/settings")
       .then((res) => {
+        if (cancelled) return;
         if (res?.wall) {
           setWall({ ...wall, ...res.wall });
         }
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.uid]);
 

@@ -38,6 +38,8 @@ type TransferJob struct {
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 	cancelCh   chan struct{}
+	cancelOnce sync.Once
+	abortFn    func()
 }
 
 type transferQueue struct {
@@ -55,6 +57,9 @@ func (q *transferQueue) add(j *TransferJob) {
 	defer q.mu.Unlock()
 	q.jobs = append([]*TransferJob{j}, q.jobs...)
 	if len(q.jobs) > 80 {
+		for _, evicted := range q.jobs[80:] {
+			delete(q.byID, evicted.ID)
+		}
 		q.jobs = q.jobs[:80]
 	}
 	q.byID[j.ID] = j
@@ -68,26 +73,56 @@ func (q *transferQueue) list(userID int64) []TransferJob {
 		if j.UserID != userID {
 			continue
 		}
-		out = append(out, *j)
+		out = append(out, TransferJob{
+			ID:         j.ID,
+			UserID:     j.UserID,
+			DeviceID:   j.DeviceID,
+			Direction:  j.Direction,
+			LocalPath:  j.LocalPath,
+			RemotePath: j.RemotePath,
+			FileName:   j.FileName,
+			TotalBytes: j.TotalBytes,
+			DoneBytes:  j.DoneBytes,
+			SpeedBps:   j.SpeedBps,
+			Status:     j.Status,
+			Error:      j.Error,
+			CreatedAt:  j.CreatedAt,
+			UpdatedAt:  j.UpdatedAt,
+		})
 	}
 	return out
+}
+
+func (q *transferQueue) update(j *TransferJob, fn func(*TransferJob)) {
+	q.mu.Lock()
+	fn(j)
+	j.UpdatedAt = time.Now().UTC()
+	q.mu.Unlock()
+}
+
+func (q *transferQueue) isCanceled(j *TransferJob) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return j.Status == "canceled"
 }
 
 func (q *transferQueue) cancel(userID int64, id string) bool {
 	q.mu.Lock()
 	j := q.byID[id]
-	q.mu.Unlock()
 	if j == nil || j.UserID != userID {
+		q.mu.Unlock()
 		return false
 	}
+	var abortFn func()
 	if j.Status == "queued" || j.Status == "running" {
-		select {
-		case <-j.cancelCh:
-		default:
-			close(j.cancelCh)
-		}
 		j.Status = "canceled"
 		j.UpdatedAt = time.Now().UTC()
+		j.cancelOnce.Do(func() { close(j.cancelCh) })
+		abortFn = j.abortFn
+	}
+	q.mu.Unlock()
+	if abortFn != nil {
+		abortFn()
 	}
 	return true
 }
@@ -185,6 +220,21 @@ func (h *handler) readSFTPFile(c *gin.Context) {
 	}
 	defer cleanup()
 
+	st, err := sc.Stat(target)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "读取文件信息失败: " + err.Error()})
+		return
+	}
+	if st.IsDir() {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "不能用文本编辑器打开目录"})
+		return
+	}
+	const maxEditableBytes int64 = 1 << 20 // 1 MB
+	if st.Size() > maxEditableBytes {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": fmt.Sprintf("文件过大（%.2f MB），在线编辑器仅支持 1 MB 以下文本文件以避免截断损坏", float64(st.Size())/(1024*1024))})
+		return
+	}
+
 	f, err := sc.Open(target)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "打开文件失败: " + err.Error()})
@@ -192,10 +242,25 @@ func (h *handler) readSFTPFile(c *gin.Context) {
 	}
 	defer f.Close()
 
-	data, err := io.ReadAll(io.LimitReader(f, 1<<20)) // 1MB text cap
+	data, err := io.ReadAll(io.LimitReader(f, maxEditableBytes+1))
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
+	}
+	if int64(len(data)) > maxEditableBytes {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "文件超过 1 MB 在线编辑上限"})
+		return
+	}
+	// Reject binary files (containing NUL bytes in first 8 KB) to prevent silent corruption
+	sampleLen := len(data)
+	if sampleLen > 8192 {
+		sampleLen = 8192
+	}
+	for i := 0; i < sampleLen; i++ {
+		if data[i] == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "检测到二进制文件，请使用下载功能而非在线文本编辑"})
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"path": target, "content": string(data)})
 }
@@ -465,6 +530,11 @@ func (h *handler) enqueueTransfer(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	req.Direction = strings.ToLower(strings.TrimSpace(req.Direction))
+	if req.Direction != "upload" && req.Direction != "download" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "direction 必须为 upload 或 download"})
+		return
+	}
 
 	buf := make([]byte, 6)
 	_, _ = rand.Read(buf)
@@ -491,55 +561,87 @@ func (h *handler) enqueueTransfer(c *gin.Context) {
 }
 
 func (h *handler) runTransferJob(dev *Device, job *TransferJob) {
-	job.Status = "running"
-	job.UpdatedAt = time.Now().UTC()
+	if h.transfers.isCanceled(job) {
+		return
+	}
+	h.transfers.update(job, func(j *TransferJob) {
+		if j.Status != "canceled" {
+			j.Status = "running"
+		}
+	})
+
+	failJob := func(errMsg string) {
+		h.transfers.update(job, func(j *TransferJob) {
+			if j.Status != "canceled" {
+				j.Status = "failed"
+				j.Error = errMsg
+			}
+		})
+	}
 
 	sc, cleanup, err := h.openSFTP(dev)
 	if err != nil {
-		job.Status = "failed"
-		job.Error = err.Error()
-		job.UpdatedAt = time.Now().UTC()
+		failJob(err.Error())
 		return
 	}
-	defer cleanup()
+	var cleanupOnce sync.Once
+	safeCleanup := func() { cleanupOnce.Do(cleanup) }
+	defer safeCleanup()
+
+	h.transfers.update(job, func(j *TransferJob) {
+		j.abortFn = safeCleanup
+	})
+	if h.transfers.isCanceled(job) {
+		return
+	}
 
 	var src io.Reader
 	var dst io.WriteCloser
 
 	if job.Direction == "upload" {
+		st, err := os.Stat(job.LocalPath)
+		if err != nil {
+			failJob(err.Error())
+			return
+		}
+		if st.IsDir() {
+			failJob("暂不支持直接传输目录")
+			return
+		}
 		lf, err := os.Open(job.LocalPath)
 		if err != nil {
-			job.Status = "failed"
-			job.Error = err.Error()
+			failJob(err.Error())
 			return
 		}
 		defer lf.Close()
-		if st, err := lf.Stat(); err == nil {
-			job.TotalBytes = st.Size()
-		}
+		h.transfers.update(job, func(j *TransferJob) { j.TotalBytes = st.Size() })
 		rf, err := sc.Create(job.RemotePath)
 		if err != nil {
-			job.Status = "failed"
-			job.Error = err.Error()
+			failJob(err.Error())
 			return
 		}
 		src, dst = lf, rf
 	} else {
+		st, err := sc.Stat(job.RemotePath)
+		if err != nil {
+			failJob(err.Error())
+			return
+		}
+		if st.IsDir() {
+			failJob("暂不支持直接传输目录")
+			return
+		}
 		rf, err := sc.Open(job.RemotePath)
 		if err != nil {
-			job.Status = "failed"
-			job.Error = err.Error()
+			failJob(err.Error())
 			return
 		}
 		defer rf.Close()
-		if st, err := rf.Stat(); err == nil {
-			job.TotalBytes = st.Size()
-		}
+		h.transfers.update(job, func(j *TransferJob) { j.TotalBytes = st.Size() })
 		_ = os.MkdirAll(filepath.Dir(job.LocalPath), 0o755)
 		lf, err := os.Create(job.LocalPath)
 		if err != nil {
-			job.Status = "failed"
-			job.Error = err.Error()
+			failJob(err.Error())
 			return
 		}
 		src, dst = rf, lf
@@ -548,40 +650,45 @@ func (h *handler) runTransferJob(dev *Device, job *TransferJob) {
 
 	chunk := make([]byte, 64*1024)
 	start := time.Now()
+	var doneBytes int64
 	for {
 		select {
 		case <-job.cancelCh:
-			job.Status = "canceled"
-			job.UpdatedAt = time.Now().UTC()
+			h.transfers.update(job, func(j *TransferJob) { j.Status = "canceled" })
 			return
 		default:
 		}
 		n, rErr := src.Read(chunk)
 		if n > 0 {
 			if _, wErr := dst.Write(chunk[:n]); wErr != nil {
-				job.Status = "failed"
-				job.Error = wErr.Error()
+				failJob(wErr.Error())
 				return
 			}
-			job.DoneBytes += int64(n)
+			doneBytes += int64(n)
 			dt := time.Since(start).Seconds()
+			speed := 0.0
 			if dt > 0.05 {
-				job.SpeedBps = float64(job.DoneBytes) / dt
+				speed = float64(doneBytes) / dt
 			}
-			job.UpdatedAt = time.Now().UTC()
+			h.transfers.update(job, func(j *TransferJob) {
+				j.DoneBytes = doneBytes
+				j.SpeedBps = speed
+			})
 		}
 		if rErr == io.EOF {
 			break
 		}
 		if rErr != nil {
-			job.Status = "failed"
-			job.Error = rErr.Error()
+			failJob(rErr.Error())
 			return
 		}
 	}
 
-	job.Status = "done"
-	job.UpdatedAt = time.Now().UTC()
+	h.transfers.update(job, func(j *TransferJob) {
+		if j.Status != "canceled" {
+			j.Status = "done"
+		}
+	})
 }
 
 func (h *handler) listTransfers(c *gin.Context) {

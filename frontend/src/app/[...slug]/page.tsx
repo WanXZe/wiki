@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
-import { apiFetch, clearToken, getToken, type AuthUser } from "@/lib/api";
+import { ApiError, apiFetch, getToken, type AuthUser } from "@/lib/api";
+import { useWorkspace } from "@/lib/workspace-context";
 import { MODULE_ROUTES, type ModuleRouteDef } from "@/generated/module-routes";
 
 function matchRoute(
@@ -28,7 +29,11 @@ function matchRoute(
       const pSeg = patternSegs[i];
       const uSeg = pathSegs[i];
       if (pSeg.startsWith(":")) {
-        extracted[pSeg.slice(1)] = decodeURIComponent(uSeg);
+        try {
+          extracted[pSeg.slice(1)] = decodeURIComponent(uSeg);
+        } catch {
+          return null;
+        }
       } else if (pSeg !== uSeg) {
         matched = false;
         break;
@@ -43,11 +48,15 @@ function matchRoute(
 
 export default function ModuleCatchAllPage() {
   const router = useRouter();
+  const { logout } = useWorkspace();
   const routeParams = useParams<{ slug?: string[] }>();
   const pathname = "/" + (routeParams?.slug?.join("/") ?? "");
 
   const matched = useMemo(() => matchRoute(pathname, MODULE_ROUTES), [pathname]);
-  const [authState, setAuthState] = useState<"idle" | "checking" | "ok" | "forbidden">("idle");
+  const [authResult, setAuthResult] = useState<{
+    path: string;
+    state: "checking" | "ok" | "forbidden";
+  }>({ path: "", state: "checking" });
 
   useEffect(() => {
     if (!matched) return;
@@ -60,28 +69,46 @@ export default function ModuleCatchAllPage() {
       matched.route.visibility === "public";
 
     if (!mustAuth) {
-      setAuthState("ok");
+      setAuthResult({ path: pathname, state: "ok" });
       return;
     }
+
+    const nextTarget =
+      typeof window !== "undefined" ? `${pathname}${window.location.search || ""}` : pathname;
+
     const token = getToken();
     if (!token) {
-      router.replace(`/login?next=${encodeURIComponent(pathname)}`);
+      setAuthResult({ path: pathname, state: "checking" });
+      router.replace(`/login?next=${encodeURIComponent(nextTarget)}`);
       return;
     }
-    setAuthState("checking");
+
+    let cancelled = false;
+    setAuthResult({ path: pathname, state: "checking" });
     apiFetch<{ user: AuthUser }>("/api/auth/me")
       .then((res) => {
+        if (cancelled) return;
         if (requiredRole && res.user?.role !== requiredRole) {
-          setAuthState("forbidden");
+          setAuthResult({ path: pathname, state: "forbidden" });
           return;
         }
-        setAuthState("ok");
+        setAuthResult({ path: pathname, state: "ok" });
       })
-      .catch(() => {
-        clearToken();
-        router.replace(`/login?next=${encodeURIComponent(pathname)}`);
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          logout();
+          router.replace(`/login?next=${encodeURIComponent(nextTarget)}`);
+        } else {
+          // Transient error: keep user state, allow retry on reload
+          setAuthResult({ path: pathname, state: "checking" });
+        }
       });
-  }, [matched, pathname, router]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [matched, pathname, router, logout]);
 
   if (!matched) {
     return (
@@ -99,7 +126,9 @@ export default function ModuleCatchAllPage() {
     );
   }
 
-  if (authState === "forbidden") {
+  const effectiveState = authResult.path === pathname ? authResult.state : "checking";
+
+  if (effectiveState === "forbidden") {
     const visLabel =
       matched.route.visibility === "private"
         ? "私有模块（仅管理员本地可见）"
@@ -129,7 +158,7 @@ export default function ModuleCatchAllPage() {
       matched.route.visibility === "public" ||
       matched.route.visibility === "personal" ||
       matched.route.visibility === "private") &&
-    authState !== "ok"
+    effectiveState !== "ok"
   ) {
     return (
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center text-sm text-[var(--muted)]">

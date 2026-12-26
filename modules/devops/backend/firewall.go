@@ -108,14 +108,14 @@ $udp = @(Get-NetUDPEndpoint | Select-Object -First 80 | ForEach-Object {
 $rules = @()
 Get-NetFirewallRule -Direction Inbound -Enabled True | Where-Object { $_.DisplayName -like 'DevHub-*' } | ForEach-Object {
   $pf = $_ | Get-NetFirewallPortFilter
-  $rules += [PSCustomObject]@{ name = $_.DisplayName; action = $_.Action.ToString(); proto = $pf.Protocol; port = $pf.LocalPort }
+  $rules += [PSCustomObject]@{ name = $_.DisplayName; action = $_.Action.ToString(); proto = ($pf.Protocol -as [string]); port = (@($pf.LocalPort) -join ',') }
 }
 [PSCustomObject]@{
   enabled = $enabled
   profiles = ($profiles | ForEach-Object { "$($_.Name):$($_.Enabled)" }) -join ', '
-  tcp = $tcp
-  udp = $udp
-  rules = $rules
+  tcp = @($tcp)
+  udp = @($udp)
+  rules = @($rules)
 } | ConvertTo-Json -Depth 4 -Compress
 `
 	out, err := runLocalPS(10*time.Second, ps)
@@ -147,11 +147,14 @@ Get-NetFirewallRule -Direction Inbound -Enabled True | Where-Object { $_.Display
 			Port   string `json:"port"`
 		} `json:"rules"`
 	}
-	if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
-		st.Enabled = parsed.Enabled
-		st.RawInfo = parsed.Profiles
-		for _, r := range parsed.Rules {
-			if p, err := strconv.Atoi(strings.TrimSpace(r.Port)); err == nil && p > 0 {
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return st, fmt.Errorf("解析 Windows 防火墙 JSON 失败: %w", err)
+	}
+	st.Enabled = parsed.Enabled
+	st.RawInfo = parsed.Profiles
+	for _, r := range parsed.Rules {
+		for _, tok := range strings.Split(r.Port, ",") {
+			if p, err := strconv.Atoi(strings.TrimSpace(tok)); err == nil && p > 0 {
 				it := getOrCreate(p, r.Proto)
 				act := strings.ToLower(r.Action)
 				if act == "allow" {
@@ -163,33 +166,33 @@ Get-NetFirewallRule -Direction Inbound -Enabled True | Where-Object { $_.Display
 				}
 			}
 		}
-		for _, t := range parsed.TCP {
-			if t.Port <= 0 {
-				continue
-			}
-			it := getOrCreate(t.Port, "tcp")
-			it.Listening = true
-			if t.Proc != "" && it.Process == "" {
-				it.Process = t.Proc
-			}
-			if it.RuleAction == "" {
-				it.RuleAction = "listening"
-				it.Open = true
-			}
+	}
+	for _, t := range parsed.TCP {
+		if t.Port <= 0 {
+			continue
 		}
-		for _, u := range parsed.UDP {
-			if u.Port <= 0 {
-				continue
-			}
-			it := getOrCreate(u.Port, "udp")
-			it.Listening = true
-			if u.Proc != "" && it.Process == "" {
-				it.Process = u.Proc
-			}
-			if it.RuleAction == "" {
-				it.RuleAction = "listening"
-				it.Open = true
-			}
+		it := getOrCreate(t.Port, "tcp")
+		it.Listening = true
+		if t.Proc != "" && it.Process == "" {
+			it.Process = t.Proc
+		}
+		if it.RuleAction == "" {
+			it.RuleAction = "listening"
+			it.Open = !st.Enabled
+		}
+	}
+	for _, u := range parsed.UDP {
+		if u.Port <= 0 {
+			continue
+		}
+		it := getOrCreate(u.Port, "udp")
+		it.Listening = true
+		if u.Proc != "" && it.Process == "" {
+			it.Process = u.Proc
+		}
+		if it.RuleAction == "" {
+			it.RuleAction = "listening"
+			it.Open = !st.Enabled
 		}
 	}
 
@@ -565,8 +568,10 @@ func buildPortCmd(engine string, port int, proto string, action string) (string,
 	if port < 1 || port > 65535 {
 		return "", fmt.Errorf("invalid port %d", port)
 	}
-	if proto != "udp" {
+	if strings.ToLower(strings.TrimSpace(proto)) != "udp" {
 		proto = "tcp"
+	} else {
+		proto = "udp"
 	}
 	switch engine {
 	case "ufw":
@@ -675,10 +680,18 @@ func (h *handler) batchFirewallPorts(c *gin.Context) {
 		return
 	}
 
+	protectedSSHPort := 22
+	if dev != nil && dev.Port > 0 && dev.Port <= 65535 {
+		protectedSSHPort = dev.Port
+	}
+	isProtectedPort := func(port int) bool {
+		return port == 22 || port == protectedSSHPort
+	}
+
 	if id == 0 && runtime.GOOS == "windows" {
 		count := 0
 		for _, p := range req.Ports {
-			if p.Port == 22 && req.Action == "close" {
+			if isProtectedPort(p.Port) && req.Action == "close" {
 				continue
 			}
 			if _, err := manageLocalWindowsPort(p.Port, p.Protocol, req.Action); err != nil {
@@ -692,16 +705,24 @@ func (h *handler) batchFirewallPorts(c *gin.Context) {
 	}
 
 	var cmds []string
+	var lastUnsupportedErr error
 	for _, p := range req.Ports {
-		if p.Port == 22 && req.Action == "close" {
+		if isProtectedPort(p.Port) && req.Action == "close" {
 			continue
 		}
-		if cmd, err := buildPortCmd(req.Engine, p.Port, p.Protocol, req.Action); err == nil {
-			cmds = append(cmds, cmd)
+		cmd, err := buildPortCmd(req.Engine, p.Port, p.Protocol, req.Action)
+		if err != nil {
+			lastUnsupportedErr = err
+			continue
 		}
+		cmds = append(cmds, cmd)
 	}
 	if len(cmds) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "没有可执行的端口规则（已自动保护 22 SSH 端口）"})
+		if lastUnsupportedErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": lastUnsupportedErr.Error()})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("没有可执行的端口规则（已自动保护 SSH 端口 %d）", protectedSSHPort)})
 		return
 	}
 

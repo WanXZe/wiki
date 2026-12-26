@@ -751,7 +751,7 @@ export default function DevOpsRemotePage() {
                 style={{ width: `${layout.sftpWidth}px` }}
                 className="h-full shrink-0 overflow-hidden"
               >
-                <SftpDualPane deviceId={activeTab.deviceId} allowLocalDual={isAdmin} onToast={showToast} />
+                <SftpDualPane key={activeTab.deviceId} deviceId={activeTab.deviceId} allowLocalDual={isAdmin} onToast={showToast} />
               </div>
               <div
                 onMouseDown={(e) => beginDrag("sftp", e)}
@@ -875,7 +875,8 @@ export default function DevOpsRemotePage() {
                   <TunnelAndSnippetDrawer
                     key={drawerTab}
                     deviceId={activeTab?.deviceId || 0}
-                    defaultTab={drawerTab}
+                    defaultTab={isAdmin ? drawerTab : "snippets"}
+                    allowTunnels={isAdmin}
                     onClose={() => setLayout((l) => ({ ...l, showDrawer: false }))}
                     onSendActive={sendToActive}
                     onBroadcastAll={broadcastAll}
@@ -904,9 +905,15 @@ export default function DevOpsRemotePage() {
                 className="h-full shrink-0 overflow-hidden"
               >
                 <MonitorAndProcPane
+                  key={activeTab.deviceId}
                   deviceId={activeTab.deviceId}
                   host={activeTab.host}
                   initialNotes={activeTab.notesMd}
+                  onNotesSaved={(md) =>
+                    setTabs((prev) =>
+                      prev.map((t) => (t.deviceId === activeTab.deviceId ? { ...t, notesMd: md } : t))
+                    )
+                  }
                   onToast={showToast}
                 />
               </div>

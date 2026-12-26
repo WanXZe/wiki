@@ -78,7 +78,9 @@ func IsValidPurpose(purpose string) bool {
 	}
 }
 
-// CheckCooldown checks and reserves the per-(email, purpose) send cooldown window.
+const maxCooldownEntries = 4096
+
+// reserveCooldown checks and reserves the per-(email, purpose) send cooldown window.
 func (c *Client) reserveCooldown(email, purpose string) (time.Duration, bool) {
 	key := purpose + ":" + email
 	now := time.Now()
@@ -86,16 +88,19 @@ func (c *Client) reserveCooldown(email, purpose string) (time.Duration, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if len(c.lastSent) > 2048 {
-		for k, ts := range c.lastSent {
-			if now.Sub(ts) > c.cooldown {
-				delete(c.lastSent, k)
-			}
-		}
-	}
 	if prev, ok := c.lastSent[key]; ok {
 		if elapsed := now.Sub(prev); elapsed < c.cooldown {
 			return c.cooldown - elapsed, false
+		}
+	}
+	if len(c.lastSent) >= maxCooldownEntries {
+		for k, ts := range c.lastSent {
+			if now.Sub(ts) >= c.cooldown {
+				delete(c.lastSent, k)
+			}
+		}
+		if len(c.lastSent) >= maxCooldownEntries {
+			return c.cooldown, false
 		}
 	}
 	c.lastSent[key] = now
@@ -182,12 +187,15 @@ func (c *Client) Send(ctx context.Context, email, purpose string) (int, error) {
 		return int(wait.Seconds()) + 1, ErrCooldown
 	}
 
-	_, _, err = c.doRequest(ctx, "/v1/otp/send", map[string]any{
+	_, status, err := c.doRequest(ctx, "/v1/otp/send", map[string]any{
 		"email":   normEmail,
 		"purpose": purpose,
 	})
 	if err != nil {
-		c.releaseCooldown(normEmail, purpose)
+		// Preserve local cooldown on upstream 429 so callers cannot hammer upstream
+		if status != http.StatusTooManyRequests {
+			c.releaseCooldown(normEmail, purpose)
+		}
 		return 0, err
 	}
 	return int(c.cooldown.Seconds()), nil
@@ -216,11 +224,9 @@ func (c *Client) Verify(ctx context.Context, email, purpose, code string) (bool,
 		"code":    trimmedCode,
 	})
 	if err != nil {
-		// Upstream may return 400/422 with {"valid": false} on wrong/expired code
-		if status >= 400 && status < 500 {
-			if v, ok := res["valid"].(bool); ok && !v {
-				return false, nil
-			}
+		// Treat upstream 400/422 verification rejection as invalid/expired OTP rather than 502
+		if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
+			return false, nil
 		}
 		return false, err
 	}

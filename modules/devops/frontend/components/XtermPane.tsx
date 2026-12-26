@@ -451,6 +451,9 @@ export function XtermPane({
     term.options.cursorBlink = appearance.cursorBlink;
     term.options.fontFamily = appearance.fontFamily;
     fitRef.current?.fit();
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+    }
   }, [appearance]);
 
   async function handleKeepAliveChange(mins: number) {

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 	"personal-hub/backend/pkg/core"
 	"personal-hub/backend/pkg/middleware"
 )
+
+var reValidSkillSlug = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
 
 type Skill struct {
 	ID          int64     `json:"id"`
@@ -40,7 +43,8 @@ func Register(app *core.App) error {
 	h := &handler{db: app.DB}
 	app.Public.GET("/skills", h.list)
 	app.Public.GET("/skills/:slug", h.getBySlug)
-	app.Public.GET("/raw/skills/:slug", h.rawBySlug)
+	// Raw endpoint allows anonymous curl/browser fetch for is_public=1 skills while enforcing JWT for private skills
+	app.API.GET("/raw/skills/:slug", middleware.OptionalAuth(app.Config.JWTSecret, app.DB), h.rawBySlug)
 	app.User.POST("/skills", h.create)
 	app.User.PUT("/skills/:id", h.update)
 	app.User.DELETE("/skills/:id", h.delete)
@@ -277,9 +281,21 @@ func (h *handler) create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	slug := strings.TrimSpace(req.Slug)
+	name := strings.TrimSpace(req.Name)
+	if !reValidSkillSlug.MatchString(slug) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "slug 仅支持字母、数字、点、下划线或横杠"})
+		return
+	}
+	if name == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Skill 名称不能为空"})
+		return
+	}
+	req.Category = strings.TrimSpace(req.Category)
 	if req.Category == "" {
 		req.Category = "General"
 	}
+	req.Version = strings.TrimSpace(req.Version)
 	if req.Version == "" {
 		req.Version = "1.0.0"
 	}
@@ -295,14 +311,14 @@ func (h *handler) create(c *gin.Context) {
 
 	res, err := h.db.Exec(
 		`INSERT INTO skills (user_id, author_name, slug, name, category, description, content, version, tags, is_public, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		claims.UserID, claims.Username, strings.TrimSpace(req.Slug), strings.TrimSpace(req.Name), strings.TrimSpace(req.Category), req.Description, req.Content, strings.TrimSpace(req.Version), string(tagsJSON), isPublic, now, now,
+		claims.UserID, claims.Username, slug, name, req.Category, req.Description, req.Content, req.Version, string(tagsJSON), isPublic, now, now,
 	)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to create skill (slug may already exist)"})
 		return
 	}
 	id, _ := res.LastInsertId()
-	c.JSON(http.StatusCreated, gin.H{"id": id, "slug": strings.TrimSpace(req.Slug)})
+	c.JSON(http.StatusCreated, gin.H{"id": id, "slug": slug})
 }
 
 func (h *handler) update(c *gin.Context) {
@@ -313,7 +329,8 @@ func (h *handler) update(c *gin.Context) {
 	}
 	id := c.Param("id")
 	var ownerID int64
-	if err := h.db.QueryRow(`SELECT user_id FROM skills WHERE id = ?`, id).Scan(&ownerID); err != nil {
+	var existingPublic int
+	if err := h.db.QueryRow(`SELECT user_id, is_public FROM skills WHERE id = ?`, id).Scan(&ownerID, &existingPublic); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "skill not found"})
 		return
 	}
@@ -330,15 +347,27 @@ func (h *handler) update(c *gin.Context) {
 		Content     string   `json:"content"`
 		Version     string   `json:"version"`
 		Tags        []string `json:"tags"`
-		IsPublic    bool     `json:"is_public"`
+		IsPublic    *bool    `json:"is_public"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	slug := strings.TrimSpace(req.Slug)
+	name := strings.TrimSpace(req.Name)
+	if !reValidSkillSlug.MatchString(slug) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "slug 仅支持字母、数字、点、下划线或横杠"})
+		return
+	}
+	if name == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Skill 名称不能为空"})
+		return
+	}
+	req.Category = strings.TrimSpace(req.Category)
 	if req.Category == "" {
 		req.Category = "General"
 	}
+	req.Version = strings.TrimSpace(req.Version)
 	if req.Version == "" {
 		req.Version = "1.0.0"
 	}
@@ -346,14 +375,18 @@ func (h *handler) update(c *gin.Context) {
 		req.Tags = []string{}
 	}
 	tagsJSON, _ := json.Marshal(req.Tags)
-	isPublic := 0
-	if req.IsPublic {
-		isPublic = 1
+	isPublic := existingPublic
+	if req.IsPublic != nil {
+		if *req.IsPublic {
+			isPublic = 1
+		} else {
+			isPublic = 0
+		}
 	}
 
 	_, err := h.db.Exec(
 		`UPDATE skills SET slug=?, name=?, category=?, description=?, content=?, version=?, tags=?, is_public=?, updated_at=? WHERE id=?`,
-		strings.TrimSpace(req.Slug), strings.TrimSpace(req.Name), strings.TrimSpace(req.Category), req.Description, req.Content, strings.TrimSpace(req.Version), string(tagsJSON), isPublic, time.Now().UTC(), id,
+		slug, name, req.Category, req.Description, req.Content, req.Version, string(tagsJSON), isPublic, time.Now().UTC(), id,
 	)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

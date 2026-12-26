@@ -551,6 +551,27 @@ func (h *handler) deleteDevice(c *gin.Context) {
 		ms.close()
 	}
 	h.stopRemoteCollector(dev.ID)
+	// Stop any active tunnels belonging to this device
+	if rows, qerr := h.db.Query(`SELECT id FROM devops_tunnels WHERE device_id = ?`, dev.ID); qerr == nil {
+		var tidList []int64
+		for rows.Next() {
+			var tid int64
+			if rows.Scan(&tid) == nil {
+				tidList = append(tidList, tid)
+			}
+		}
+		rows.Close()
+		for _, tid := range tidList {
+			h.tunnels.stop(tid)
+		}
+	}
+	h.netMu.Lock()
+	delete(h.lastNetMap, dev.ID)
+	h.netMu.Unlock()
+	_, _ = h.db.Exec(`DELETE FROM devops_tunnels WHERE device_id = ?`, dev.ID)
+	_, _ = h.db.Exec(`DELETE FROM devops_bookmarks WHERE device_id = ?`, dev.ID)
+	_, _ = h.db.Exec(`DELETE FROM devops_traffic_logs WHERE device_id = ?`, dev.ID)
+	_, _ = h.db.Exec(`DELETE FROM devops_traffic_bans WHERE device_id = ?`, dev.ID)
 	_, _ = h.db.Exec(`DELETE FROM devops_devices WHERE id = ? AND user_id = ?`, dev.ID, dev.UserID)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
@@ -711,7 +732,7 @@ echo "UPTIME=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)"
 echo "LOAD=$(awk "{print \$1,\$2,\$3}" /proc/loadavg 2>/dev/null)"
 echo "PROCS=$(ps -e 2>/dev/null | tail -n +2 | wc -l | tr -d " ")"
 echo "CORES=$(nproc 2>/dev/null || echo 1)"
-echo "MEM=$(free -b 2>/dev/null | awk "/^Mem:/{print \$2,\$3,\$6,\$4}")"
+echo "MEM=$(free -b 2>/dev/null | awk "/^Mem:/{avail=\$7; if(avail==\"\") avail=\$4; print \$2,\$3,\$6,avail}")"
 echo "NET=$(awk "NR>2 && \$1!~/lo:/{rx+=\$2; tx+=\$10} END{printf \"%.0f %.0f\", tx, rx}" /proc/net/dev 2>/dev/null)"
 if command -v nvidia-smi >/dev/null 2>&1; then
   echo "GPU=$(nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1)"
@@ -724,7 +745,7 @@ sleep 0.25
 echo "---CPU2---"
 grep "^cpu" /proc/stat 2>/dev/null
 echo "---DISKS---"
-df -B1 -T -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | tail -n +2 | awk "{print \$7\"|\"\$2\"|\"\$3\"|\"\$4}"
+df -P -B1 -T -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null | tail -n +2 | awk "{print \$7\"|\"\$2\"|\"\$3\"|\"\$4}"
 '`
 
 	out, err := h.runSSHCommandAdv(dev, script, 12*time.Second)

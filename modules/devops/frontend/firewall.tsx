@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpDown,
@@ -66,27 +66,41 @@ export default function DevOpsFirewallPage() {
   const [newProto, setNewProto] = useState<"tcp" | "udp">("tcp");
   const [newAction, setNewAction] = useState<"open" | "close">("open");
 
+  const fwReqSeqRef = useRef(0);
+  const sshPort = !selectedDevice.is_local && selectedDevice.port > 0 ? selectedDevice.port : 22;
+
   const loadFirewall = useCallback(async () => {
     if (blockedLocal) return;
+    const seq = ++fwReqSeqRef.current;
     setLoading(true);
     setErrMsg("");
     try {
       const res = await apiFetch<FirewallStatus>(
         `/api/devops/devices/${targetDeviceId}/firewall`
       );
+      if (seq !== fwReqSeqRef.current) return;
       setStatus(res);
     } catch (err) {
+      if (seq !== fwReqSeqRef.current) return;
+      setStatus(null);
       setErrMsg(err instanceof Error ? err.message : "读取防火墙状态失败");
     } finally {
-      setLoading(false);
+      if (seq === fwReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [targetDeviceId, blockedLocal]);
 
   useEffect(() => {
+    setStatus(null);
+    setSelectedKeys({});
     if (blockedLocal) return;
     loadFirewall();
     const timer = setInterval(loadFirewall, 10000);
-    return () => clearInterval(timer);
+    return () => {
+      fwReqSeqRef.current++;
+      clearInterval(timer);
+    };
   }, [loadFirewall, blockedLocal]);
 
   const filteredPorts = useMemo(() => {
@@ -136,11 +150,11 @@ export default function DevOpsFirewallPage() {
     }
   }
 
-  async function handlePortAction(port: number, protocol: string, action: "open" | "close" | "delete") {
-    if (!status) return;
-    if (port === 22 && action !== "open") {
-      if (!window.confirm("警告：关闭或删除 22 端口可能导致 SSH 断连！确定继续吗？")) {
-        return;
+  async function handlePortAction(port: number, protocol: string, action: "open" | "close" | "delete"): Promise<boolean> {
+    if (!status) return false;
+    if ((port === 22 || port === sshPort) && action !== "open") {
+      if (!window.confirm(`警告：关闭或删除 SSH 端口 ${port} 可能导致远程断连！确定继续吗？`)) {
+        return false;
       }
     }
     setBusy(true);
@@ -151,8 +165,10 @@ export default function DevOpsFirewallPage() {
       });
       showToast(`端口 ${port}/${protocol} 操作成功 (${action})`);
       await loadFirewall();
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : "端口操作失败");
+      return false;
     } finally {
       setBusy(false);
     }
@@ -165,8 +181,8 @@ export default function DevOpsFirewallPage() {
       showToast("请输入有效端口号 (1-65535)");
       return;
     }
-    await handlePortAction(p, newProto, newAction);
-    setNewPort("");
+    const ok = await handlePortAction(p, newProto, newAction);
+    if (ok) setNewPort("");
   }
 
   async function batchAction(action: "open" | "close") {
@@ -179,7 +195,7 @@ export default function DevOpsFirewallPage() {
     }
     if (
       !window.confirm(
-        `确定一键${action === "open" ? "放行开启" : "关闭封禁"} ${targets.length} 个端口吗？（后端自动保护 22 端口）`
+        `确定一键${action === "open" ? "放行开启" : "关闭封禁"} ${targets.length} 个端口吗？（前后端自动保护 SSH 端口 ${sshPort}${sshPort !== 22 ? " 与 22" : ""}）`
       )
     ) {
       return;

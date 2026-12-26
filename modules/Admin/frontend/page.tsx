@@ -50,6 +50,7 @@ interface AdminOverview {
 interface AdminUserDetail {
   id: number;
   username: string;
+  email?: string;
   role: string;
   status: string;
   created_at: string;
@@ -65,6 +66,11 @@ function generateStrongPassword(): string {
     return crypto.randomUUID();
   }
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%";
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const buf = new Uint32Array(16);
+    crypto.getRandomValues(buf);
+    return Array.from(buf, (n) => chars[n % chars.length]).join("");
+  }
   let out = "";
   for (let i = 0; i < 16; i++) {
     out += chars[Math.floor(Math.random() * chars.length)];
@@ -175,6 +181,7 @@ export default function AdminDashboardPage() {
       if (!q) return true;
       return (
         u.username.toLowerCase().includes(q) ||
+        (u.email || "").toLowerCase().includes(q) ||
         u.role.toLowerCase().includes(q) ||
         String(u.id).includes(q)
       );
@@ -211,8 +218,8 @@ export default function AdminDashboardPage() {
   async function handleResetPassword(e: FormEvent) {
     e.preventDefault();
     if (!pwdModal) return;
-    if (pwdModal.newPassword.length < 6) {
-      showToast("新密码至少 6 位");
+    if (pwdModal.newPassword.length < 6 || new TextEncoder().encode(pwdModal.newPassword).length > 72) {
+      showToast("新密码长度须为 6 位以上且不超过 72 字节");
       return;
     }
     setSavingPwd(true);
@@ -239,7 +246,7 @@ export default function AdminDashboardPage() {
         method: "POST",
         body: JSON.stringify({
           space: quotaModal.user.username,
-          mb: Number(quotaModal.mb) || 0,
+          mb: Math.max(0, Math.floor(Number(quotaModal.mb) || 0)),
         }),
       });
       showToast(`已更新「${quotaModal.user.username}」博客空间配额`);
@@ -407,6 +414,9 @@ export default function AdminDashboardPage() {
                           </span>
                         )}
                       </div>
+                      {u.email && (
+                        <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">{u.email}</div>
+                      )}
                     </td>
                     <td className="px-3 py-3">
                       {isAdmin ? (
@@ -556,14 +566,14 @@ export default function AdminDashboardPage() {
 
             <div className="space-y-2">
               <label className="block text-xs font-medium text-[var(--muted)]">
-                新密码（至少 6 位，支持点击右侧一键生成随机 UUID 强密码）
+                新密码（6~72 字节，支持点击右侧一键生成随机 UUID 强密码）
               </label>
               <div className="flex gap-2">
                 <input
                   type="text"
                   required
                   minLength={6}
-                  maxLength={128}
+                  maxLength={72}
                   value={pwdModal.newPassword}
                   onChange={(e) =>
                     setPwdModal({ ...pwdModal, newPassword: e.target.value, copied: false })
@@ -651,6 +661,7 @@ export default function AdminDashboardPage() {
               </label>
               <input
                 type="number"
+                step={1}
                 min={0}
                 max={10240}
                 value={quotaModal.mb}

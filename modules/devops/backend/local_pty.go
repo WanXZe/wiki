@@ -70,11 +70,18 @@ func (h *handler) wsLocalTerminal(c *gin.Context) {
 		_ = ws.WriteMessage(websocket.TextMessage, []byte("Failed to start "+label+": "+err.Error()+"\r\n"))
 		return
 	}
+	waitDone := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(waitDone)
+		_ = ws.Close()
+	}()
 	defer func() {
 		_ = stdin.Close()
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
+		<-waitDone
 	}()
 
 	var writeMu sync.Mutex

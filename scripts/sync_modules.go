@@ -168,14 +168,21 @@ func marshalPrettyJSON(v any) string {
 
 func normalizeVisibility(raw rawManifest, manifestPath string) string {
 	vis := strings.ToLower(strings.TrimSpace(raw.Visibility))
+	isAdminRole := strings.EqualFold(strings.TrimSpace(raw.RequireRole), "admin")
 	if vis == "" {
-		if strings.EqualFold(strings.TrimSpace(raw.RequireRole), "admin") {
+		if isAdminRole {
 			return VisibilityPersonal
 		}
 		return VisibilityPublic
 	}
 	switch vis {
-	case VisibilityPublic, VisibilityPersonal, VisibilityPrivate:
+	case VisibilityPublic:
+		// Guard against desync: requireRole="admin" with visibility="public" must enforce admin on backend too
+		if isAdminRole {
+			return VisibilityPersonal
+		}
+		return vis
+	case VisibilityPersonal, VisibilityPrivate:
 		return vis
 	default:
 		fmt.Fprintf(os.Stderr, "invalid visibility %q in %s (must be one of: public, personal, private)\n", raw.Visibility, manifestPath)
@@ -539,27 +546,28 @@ func ensurePreCommitHook(root string) {
 ` + preCommitMarker + `
 # Blocks accidental commits of visibility="private" modules, generated registries, or local-only docs.
 
-STAGED=$(git diff --cached --name-only --diff-filter=ACM)
-[ -z "$STAGED" ] && exit 0
-
 FAILED=0
 
-for f in $STAGED; do
+while IFS= read -r f; do
+  [ -z "$f" ] && continue
   case "$f" in
     LOCAL_README.md|backend/internal/registry/generated_modules.go|frontend/src/generated/modules.ts|frontend/src/generated/module-routes.tsx)
       echo "[pre-commit] BLOCKED: $f must not be committed to GitHub." >&2
       FAILED=1
       ;;
     modules/*/*)
-      MOD_DIR=$(echo "$f" | cut -d/ -f2)
+      MOD_DIR=$(printf '%s' "$f" | cut -d/ -f2)
       MANIFEST="modules/$MOD_DIR/module.json"
-      if [ -f "$MANIFEST" ] && grep -Eiq '"visibility"[[:space:]]*:[[:space:]]*"private"' "$MANIFEST"; then
+      MANIFEST_CONTENT=$(git show ":$MANIFEST" 2>/dev/null || cat "$MANIFEST" 2>/dev/null)
+      if printf '%s' "$MANIFEST_CONTENT" | grep -Eiq '"visibility"[[:space:]]*:[[:space:]]*"private"'; then
         echo "[pre-commit] BLOCKED: $f belongs to private module 'modules/$MOD_DIR' (visibility=private)." >&2
         FAILED=1
       fi
       ;;
   esac
-done
+done <<EOF
+$(git diff --cached --name-only --diff-filter=ACM)
+EOF
 
 if [ "$FAILED" -ne 0 ]; then
   echo "[pre-commit] Commit aborted to protect private modules and local-only files." >&2

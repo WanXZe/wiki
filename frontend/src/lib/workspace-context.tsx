@@ -1,7 +1,7 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { apiFetch, clearToken, getToken, type AuthUser } from "@/lib/api";
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { ApiError, apiFetch, clearToken, getToken, type AuthUser } from "@/lib/api";
 
 export interface DeviceInfo {
   id: number;
@@ -102,14 +102,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [selectedDevice, setSelectedDeviceState] = useState<DeviceInfo>(LOCAL_DEVICE);
   const [wall, setWallState] = useState<BlogWallConfig>(DEFAULT_WALL);
   const [toast, setToast] = useState("");
+  const authReqSeqRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
 
   const loadUserScopedPrefs = useCallback((user: AuthUser | null) => {
     try {
       const savedDev = localStorage.getItem(deviceStorageKey(user?.uid));
       if (savedDev) {
         const parsed = JSON.parse(savedDev) as DeviceInfo;
-        if (parsed && typeof parsed.id === "number") {
-          // Non-admin should never stay stuck on localhost device 0 unless they have none
+        if (parsed && typeof parsed.id === "number" && (user?.role === "admin" || parsed.id !== 0)) {
           setSelectedDeviceState(parsed);
         } else {
           setSelectedDeviceState(LOCAL_DEVICE);
@@ -131,6 +132,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshUser = useCallback(async (): Promise<AuthUser | null> => {
+    const seq = ++authReqSeqRef.current;
     const token = getToken();
     if (!token) {
       setCurrentUser(null);
@@ -141,24 +143,32 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     setAuthLoading(true);
     try {
       const res = await apiFetch<{ user: AuthUser }>("/api/auth/me");
+      if (seq !== authReqSeqRef.current) return null;
       const u = res.user;
       const normalized: AuthUser = {
         uid: u.uid ?? u.id ?? 0,
         id: u.id ?? u.uid ?? 0,
         username: u.username,
+        email: u.email ?? "",
         role: u.role,
         status: u.status,
       };
       setCurrentUser(normalized);
       loadUserScopedPrefs(normalized);
       return normalized;
-    } catch {
-      clearToken();
-      setCurrentUser(null);
-      loadUserScopedPrefs(null);
+    } catch (err) {
+      if (seq !== authReqSeqRef.current) return null;
+      // Only clear credentials on definitive 401/403; preserve session across transient 5xx/network glitches
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearToken();
+        setCurrentUser(null);
+        loadUserScopedPrefs(null);
+      }
       return null;
     } finally {
-      setAuthLoading(false);
+      if (seq === authReqSeqRef.current) {
+        setAuthLoading(false);
+      }
     }
   }, [loadUserScopedPrefs]);
 
@@ -167,8 +177,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, [refreshUser]);
 
   const logout = useCallback(() => {
+    authReqSeqRef.current++;
     clearToken();
     setCurrentUser(null);
+    setModuleSidebar(null);
+    setTopBarContent(null);
+    setSidebarMode("nav");
     setSelectedDeviceState(LOCAL_DEVICE);
     setWallState(DEFAULT_WALL);
   }, []);
@@ -206,8 +220,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => {
-      setToast((prev) => (prev === msg ? "" : prev));
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast("");
+      toastTimerRef.current = null;
     }, 3200);
   }, []);
 

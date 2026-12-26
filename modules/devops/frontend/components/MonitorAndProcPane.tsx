@@ -61,11 +61,13 @@ export function MonitorAndProcPane({
   deviceId,
   host,
   initialNotes = "",
+  onNotesSaved,
   onToast,
 }: {
   deviceId: number;
   host: string;
   initialNotes?: string;
+  onNotesSaved?: (notes: string) => void;
   onToast?: (msg: string) => void;
 }) {
   const [tab, setTab] = useState<"monitor" | "procs" | "notes">("monitor");
@@ -149,11 +151,16 @@ export function MonitorAndProcPane({
   }
 
   async function saveNotes() {
-    await apiFetch(`/api/devops/devices/${deviceId}/notes`, {
-      method: "POST",
-      body: JSON.stringify({ notes_md: notes }),
-    });
-    onToast?.("设备运维笔记已保存");
+    try {
+      await apiFetch(`/api/devops/devices/${deviceId}/notes`, {
+        method: "POST",
+        body: JSON.stringify({ notes_md: notes }),
+      });
+      onNotesSaved?.(notes);
+      onToast?.("设备运维笔记已保存");
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : "保存笔记失败");
+    }
   }
 
   const memTotal = metrics?.mem_total_bytes || 1;
