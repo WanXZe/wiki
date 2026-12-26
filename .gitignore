@@ -8,6 +8,7 @@ README/LOCAL_*.md
 /frontend/src/generated/module-routes.tsx
 
 # BEGIN MANAGED PRIVATE MODULES (auto-maintained by scripts/sync_modules.go)
+/modules/vpn/
 # END MANAGED PRIVATE MODULES
 
 # Runtime databases, secrets & uploaded media
