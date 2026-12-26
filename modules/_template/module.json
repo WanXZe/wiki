@@ -1,0 +1,17 @@
+{
+  "id": "demo",
+  "name": "示例模块",
+  "description": "复制本目录并去掉下划线前缀，即可自动出现在左侧导航并挂载后端接口",
+  "icon": "Puzzle",
+  "path": "/demo",
+  "order": 90,
+  "requireAuth": false,
+  "children": [],
+  "routes": [
+    {
+      "path": "/demo",
+      "component": "frontend/page.tsx",
+      "requireAuth": false
+    }
+  ]
+}

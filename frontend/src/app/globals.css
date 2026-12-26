@@ -1,0 +1,279 @@
+@import "tailwindcss";
+@source "../../../modules";
+
+/* =========================================================
+   Theme Tokens (4 Classic Presets + RGB Custom Support)
+   ========================================================= */
+:root,
+[data-theme="dark-sky"] {
+  --bg: #090b10;
+  --sidebar-bg: #0c1018;
+  --surface: #111622;
+  --surface-2: #182032;
+  --input-bg: #0b0e16;
+  --code-bg: #0d111a;
+  --border: #242e42;
+  --text-strong: #f8fafc;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-hover: #7dd3fc;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-ring: rgba(56, 189, 248, 0.35);
+  --accent-text: #7dd3fc;
+  --accent-fg: #082f49;
+  --accent-inv: #fb923c;
+  --accent-inv-soft: rgba(251, 146, 60, 0.14);
+  --accent-inv-ring: rgba(251, 146, 60, 0.45);
+}
+
+[data-theme="dark-emerald"] {
+  --bg: #060b09;
+  --sidebar-bg: #09110e;
+  --surface: #0e1814;
+  --surface-2: #15241e;
+  --input-bg: #08100d;
+  --code-bg: #0a120f;
+  --border: #1e332a;
+  --text-strong: #f0fdf4;
+  --text: #dcfce7;
+  --muted: #8cb3a2;
+  --accent: #10b981;
+  --accent-hover: #34d399;
+  --accent-soft: rgba(16, 185, 129, 0.15);
+  --accent-ring: rgba(16, 185, 129, 0.38);
+  --accent-text: #6ee7b7;
+  --accent-fg: #022c22;
+  --accent-inv: #f43f5e;
+  --accent-inv-soft: rgba(244, 63, 94, 0.14);
+  --accent-inv-ring: rgba(244, 63, 94, 0.45);
+}
+
+[data-theme="light-indigo"] {
+  --bg: #f1f5f9;
+  --sidebar-bg: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #e9eff7;
+  --input-bg: #f8fafc;
+  --code-bg: #0f172a;
+  --border: #cbd5e1;
+  --text-strong: #0f172a;
+  --text: #1e293b;
+  --muted: #475569;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-soft: rgba(79, 70, 229, 0.1);
+  --accent-ring: rgba(79, 70, 229, 0.32);
+  --accent-text: #3730a3;
+  --accent-fg: #ffffff;
+  --accent-inv: #d97706;
+  --accent-inv-soft: rgba(217, 119, 6, 0.12);
+  --accent-inv-ring: rgba(217, 119, 6, 0.42);
+}
+
+[data-theme="light-amber"] {
+  --bg: #f4efe6;
+  --sidebar-bg: #fbf8f2;
+  --surface: #fffdf9;
+  --surface-2: #ece3d3;
+  --input-bg: #f8f3e8;
+  --code-bg: #1c1917;
+  --border: #d8cab3;
+  --text-strong: #1c1917;
+  --text: #292524;
+  --muted: #57534e;
+  --accent: #c26a08;
+  --accent-hover: #a15505;
+  --accent-soft: rgba(194, 106, 8, 0.12);
+  --accent-ring: rgba(194, 106, 8, 0.36);
+  --accent-text: #9a3412;
+  --accent-fg: #ffffff;
+  --accent-inv: #2563eb;
+  --accent-inv-soft: rgba(37, 99, 235, 0.12);
+  --accent-inv-ring: rgba(37, 99, 235, 0.42);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* =========================================================
+   Theme Adaptation (STRICTLY excludes .dark-surface panels)
+   ========================================================= */
+[data-theme="dark-emerald"] .bg-sky-500,
+[data-theme="dark-custom"] .bg-sky-500,
+[data-theme="light-indigo"] .bg-sky-500,
+[data-theme="light-amber"] .bg-sky-500,
+[data-theme="light-custom"] .bg-sky-500 {
+  background-color: var(--accent) !important;
+  color: var(--accent-fg) !important;
+}
+[data-theme="dark-emerald"] .hover\:bg-sky-400:hover,
+[data-theme="dark-custom"] .hover\:bg-sky-400:hover,
+[data-theme="light-indigo"] .hover\:bg-sky-400:hover,
+[data-theme="light-amber"] .hover\:bg-sky-400:hover,
+[data-theme="light-custom"] .hover\:bg-sky-400:hover {
+  background-color: var(--accent-hover) !important;
+}
+
+/* Light-mode surface/text remap — NEVER touch .dark-surface terminals/workbenches */
+[data-theme^="light-"] .glass-card {
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+[data-theme^="light-"] :not(.dark-surface):not(.dark-surface *).bg-\[\#111520\] {
+  background-color: var(--surface) !important;
+}
+[data-theme^="light-"] :not(.dark-surface):not(.dark-surface *).bg-\[\#0b0e16\] {
+  background-color: var(--input-bg) !important;
+}
+[data-theme^="light-"] :not(.dark-surface):not(.dark-surface *).text-white,
+[data-theme^="light-"] :not(.dark-surface):not(.dark-surface *).text-slate-100 {
+  color: var(--text-strong);
+}
+[data-theme^="light-"] :not(.dark-surface):not(.dark-surface *).text-slate-200,
+[data-theme^="light-"] :not(.dark-surface):not(.dark-surface *).text-slate-300 {
+  color: var(--text);
+}
+[data-theme^="light-"] :not(.dark-surface):not(.dark-surface *).text-slate-400,
+[data-theme^="light-"] :not(.dark-surface):not(.dark-surface *).text-slate-500 {
+  color: var(--muted);
+}
+
+/* Protected high-contrast dark terminal & SSH workbench */
+.dark-surface {
+  color: #e6edf3;
+  color-scheme: dark;
+}
+.dark-surface .ds-title { color: #f8fafc; }
+.dark-surface .ds-text { color: #e2e8f0; }
+.dark-surface .ds-muted { color: #94a3b8; }
+.dark-surface .ds-accent { color: #34d399; }
+
+/* =========================================================
+   Clean Markdown Typography (Theme-Aware)
+   ========================================================= */
+.md-body h1 {
+  font-size: 1.75rem;
+  font-weight: 700;
+  margin: 1.25rem 0 0.75rem;
+  color: var(--text-strong);
+}
+.md-body h2 {
+  font-size: 1.35rem;
+  font-weight: 650;
+  margin: 1.25rem 0 0.65rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-strong);
+}
+.md-body h3 {
+  font-size: 1.1rem;
+  font-weight: 600;
+  margin: 1rem 0 0.5rem;
+  color: var(--text-strong);
+}
+.md-body p {
+  margin: 0.75rem 0;
+  line-height: 1.75;
+  color: var(--text);
+}
+.md-body ul,
+.md-body ol {
+  margin: 0.75rem 0;
+  padding-left: 1.4rem;
+  color: var(--text);
+}
+.md-body ul { list-style-type: disc; }
+.md-body ol { list-style-type: decimal; }
+.md-body li { margin: 0.3rem 0; line-height: 1.7; }
+.md-body code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.875em;
+  background: var(--surface-2);
+  color: var(--accent-text);
+  padding: 0.15rem 0.4rem;
+  border-radius: 0.3rem;
+}
+.md-body pre {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  padding: 1rem;
+  overflow-x: auto;
+  margin: 1rem 0;
+}
+.md-body pre code {
+  background: transparent;
+  color: #e6edf3;
+  padding: 0;
+}
+.md-body blockquote {
+  border-left: 3px solid var(--accent);
+  padding: 0.25rem 0 0.25rem 1rem;
+  margin: 1rem 0;
+  color: var(--muted);
+  background: var(--accent-soft);
+  border-radius: 0 0.4rem 0.4rem 0;
+}
+.md-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  font-size: 0.9rem;
+}
+.md-body th,
+.md-body td {
+  border: 1px solid var(--border);
+  padding: 0.55rem 0.75rem;
+  text-align: left;
+}
+.md-body th {
+  background: var(--surface-2);
+  color: var(--text-strong);
+}
+.md-body a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* =========================================================
+   Wallpaper Glassmorphism & Click Ripple FX
+   ========================================================= */
+html.has-wall.wall-glass .glass-card {
+  background-color: color-mix(in srgb, var(--surface) 78%, transparent) !important;
+  backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
+}
+
+html.has-wall.wall-glass aside {
+  background-color: color-mix(in srgb, var(--sidebar-bg) 84%, transparent) !important;
+  backdrop-filter: blur(14px) saturate(135%);
+}
+
+@keyframes kbRipple {
+  0% {
+    transform: translate(-50%, -50%) scale(0.3);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.1);
+    opacity: 0;
+  }
+}
+
+.kb-fx-ring {
+  position: fixed;
+  pointer-events: none;
+  z-index: 9999;
+  border-radius: 9999px;
+  border: 2px solid var(--accent);
+  animation: kbRipple 560ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}

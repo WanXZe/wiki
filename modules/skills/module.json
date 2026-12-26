@@ -1,0 +1,19 @@
+{
+  "id": "skills",
+  "name": "个人Skill",
+  "description": "个人 AI Skill 仓库与一体化在线管理，支持一键复制与 Raw 直拉",
+  "icon": "Sparkles",
+  "path": "/skills",
+  "order": 30,
+  "children": [],
+  "routes": [
+    {
+      "path": "/skills",
+      "component": "frontend/list.tsx"
+    },
+    {
+      "path": "/skills/:slug",
+      "component": "frontend/detail.tsx"
+    }
+  ]
+}

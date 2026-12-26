@@ -1,0 +1,36 @@
+# Local-only detailed ops README (never push to GitHub)
+LOCAL_README.md
+README/LOCAL_*.md
+
+# Runtime databases, secrets & uploaded media
+data/
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+.vault_key
+.jwt_secret
+.env
+.env.*
+
+# Go build binaries & temp artifacts
+*.exe
+/server
+/devhub-server
+/backend/server
+/backend/devhub-server*
+/backend/tmp_*
+dist/
+
+# Next.js / Node
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/tsconfig.tsbuildinfo
+npm-debug.log*
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

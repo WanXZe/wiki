@@ -1,0 +1,34 @@
+{
+  "id": "blog",
+  "name": "博客",
+  "description": "多空间多级目录 Markdown 知识博客，支持壁纸毛玻璃与随机探索",
+  "icon": "BookOpen",
+  "path": "/blog",
+  "order": 10,
+  "children": [
+    {
+      "label": "个人中心",
+      "path": "/blog",
+      "icon": "User"
+    },
+    {
+      "label": "随机主页",
+      "path": "/blog/random",
+      "icon": "Shuffle"
+    }
+  ],
+  "routes": [
+    {
+      "path": "/blog",
+      "component": "frontend/personal.tsx"
+    },
+    {
+      "path": "/blog/random",
+      "component": "frontend/random.tsx"
+    },
+    {
+      "path": "/blog/:slug",
+      "component": "frontend/personal.tsx"
+    }
+  ]
+}

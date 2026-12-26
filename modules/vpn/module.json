@@ -1,0 +1,92 @@
+{
+  "id": "vpn",
+  "name": "VPN 控制台",
+  "description": "WanXZe VPN 节点出入站、客户端凭据、流量包商城、优惠券与订单审核一体化控制台",
+  "icon": "Globe",
+  "path": "/vpn",
+  "order": 900,
+  "requireAuth": true,
+  "requireRole": "admin",
+  "children": [
+    {
+      "label": "系统概览",
+      "path": "/vpn",
+      "icon": "LayoutDashboard",
+      "requireAuth": true
+    },
+    {
+      "label": "节点",
+      "path": "/vpn/nodes",
+      "icon": "Shield",
+      "requireAuth": true
+    },
+    {
+      "label": "商城商品",
+      "path": "/vpn/store",
+      "icon": "Layers",
+      "requireAuth": true
+    },
+    {
+      "label": "订单与客户",
+      "path": "/vpn/orders",
+      "icon": "Activity",
+      "requireAuth": true
+    }
+  ],
+  "routes": [
+    {
+      "path": "/vpn",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    },
+    {
+      "path": "/vpn/nodes",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    },
+    {
+      "path": "/vpn/outbounds",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    },
+    {
+      "path": "/vpn/clients",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    },
+    {
+      "path": "/vpn/store",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    },
+    {
+      "path": "/vpn/packages",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    },
+    {
+      "path": "/vpn/coupons",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    },
+    {
+      "path": "/vpn/orders",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    },
+    {
+      "path": "/vpn/users",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    }
+  ]
+}

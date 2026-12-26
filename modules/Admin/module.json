@@ -1,0 +1,38 @@
+{
+  "id": "OnlyAdminCanAccess",
+  "name": "管理员后台",
+  "description": "管理员后台，查看全站统计、管理用户状态、修改密码、调整配额与删除用户",
+  "icon": "Shield",
+  "path": "/OnlyAdminCanAccess",
+  "order": 1000,
+  "requireAuth": true,
+  "requireRole": "admin",
+  "children": [
+    {
+      "label": "系统总览",
+      "path": "/OnlyAdminCanAccess",
+      "icon": "LayoutDashboard",
+      "requireAuth": true
+    },
+    {
+      "label": "网站所有用户",
+      "path": "/OnlyAdminCanAccess/HowManyUsers",
+      "icon": "User",
+      "requireAuth": true
+    }
+  ],
+  "routes": [
+    {
+      "path": "/OnlyAdminCanAccess",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    },
+    {
+      "path": "/OnlyAdminCanAccess/HowManyUsers",
+      "component": "frontend/page.tsx",
+      "requireAuth": true,
+      "requireRole": "admin"
+    }
+  ]
+}

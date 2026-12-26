@@ -1,0 +1,58 @@
+{
+  "id": "devops",
+  "name": "DevOps",
+  "description": "多设备资源监控（含 GPU）、三栏 SSH 远控工作台与智能防火墙流量管理",
+  "icon": "Terminal",
+  "path": "/devops",
+  "order": 20,
+  "requireAuth": true,
+  "children": [
+    {
+      "label": "设备总览",
+      "path": "/devops",
+      "icon": "Cpu",
+      "requireAuth": true
+    },
+    {
+      "label": "设备远控",
+      "path": "/devops/remote",
+      "icon": "Terminal",
+      "requireAuth": true,
+      "requiresRemote": true
+    },
+    {
+      "label": "设备防火墙",
+      "path": "/devops/firewall",
+      "icon": "Shield",
+      "requireAuth": true
+    },
+    {
+      "label": "流量日志",
+      "path": "/devops/traffic",
+      "icon": "Activity",
+      "requireAuth": true
+    }
+  ],
+  "routes": [
+    {
+      "path": "/devops",
+      "component": "frontend/devices.tsx",
+      "requireAuth": true
+    },
+    {
+      "path": "/devops/remote",
+      "component": "frontend/remote.tsx",
+      "requireAuth": true
+    },
+    {
+      "path": "/devops/firewall",
+      "component": "frontend/firewall.tsx",
+      "requireAuth": true
+    },
+    {
+      "path": "/devops/traffic",
+      "component": "frontend/traffic.tsx",
+      "requireAuth": true
+    }
+  ]
+}
