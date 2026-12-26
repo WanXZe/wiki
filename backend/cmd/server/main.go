@@ -57,8 +57,11 @@ func main() {
 	api.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "time": time.Now().UTC()})
 	})
+	api.GET("/auth/config", authH.AuthConfig)
+	api.POST("/auth/otp/send", middleware.RateLimitByIP(15, 15*time.Minute), authH.SendOTP)
 	api.POST("/auth/login", middleware.RateLimitByIP(20, 5*time.Minute), authH.Login)
 	api.POST("/auth/register", middleware.RateLimitByIP(10, 15*time.Minute), authH.Register)
+	api.POST("/auth/reset-password", middleware.RateLimitByIP(10, 15*time.Minute), authH.ResetPasswordByOTP)
 
 	pub := api.Group("")
 	pub.Use(middleware.OptionalAuth(cfg.JWTSecret, conn))
@@ -67,6 +70,7 @@ func main() {
 	user.Use(middleware.RequireAuth(cfg.JWTSecret, conn))
 	user.GET("/auth/me", authH.Me)
 	user.POST("/auth/password", authH.ChangePassword)
+	user.POST("/auth/email", authH.BindEmail)
 
 	admin := api.Group("")
 	admin.Use(middleware.RequireAuth(cfg.JWTSecret, conn), middleware.RequireAdmin())

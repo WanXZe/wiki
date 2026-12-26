@@ -51,7 +51,15 @@ export default function ModuleCatchAllPage() {
 
   useEffect(() => {
     if (!matched) return;
-    if (!matched.route.requireAuth && !matched.route.requireRole) {
+    const isRestrictedVis =
+      matched.route.visibility === "private" || matched.route.visibility === "personal";
+    const requiredRole = isRestrictedVis ? "admin" : matched.route.requireRole;
+    const mustAuth =
+      matched.route.requireAuth ||
+      Boolean(requiredRole) ||
+      matched.route.visibility === "public";
+
+    if (!mustAuth) {
       setAuthState("ok");
       return;
     }
@@ -63,7 +71,7 @@ export default function ModuleCatchAllPage() {
     setAuthState("checking");
     apiFetch<{ user: AuthUser }>("/api/auth/me")
       .then((res) => {
-        if (matched.route.requireRole && res.user?.role !== matched.route.requireRole) {
+        if (requiredRole && res.user?.role !== requiredRole) {
           setAuthState("forbidden");
           return;
         }
@@ -92,12 +100,18 @@ export default function ModuleCatchAllPage() {
   }
 
   if (authState === "forbidden") {
+    const visLabel =
+      matched.route.visibility === "private"
+        ? "私有模块（仅管理员本地可见）"
+        : matched.route.visibility === "personal"
+        ? "个人模块（仅管理员可访问）"
+        : "受限页面（仅管理员可访问）";
     return (
       <div className="mx-auto mt-16 max-w-md rounded-2xl border border-rose-500/40 bg-[var(--surface)] p-8 text-center">
         <p className="font-mono text-xs text-rose-500">403 · FORBIDDEN</p>
-        <h1 className="mt-2 text-lg font-bold text-[var(--text-strong)]">无权访问此页面</h1>
+        <h1 className="mt-2 text-lg font-bold text-[var(--text-strong)]">无权访问此模块</h1>
         <p className="mt-2 text-xs text-[var(--muted)]">
-          当前页面仅限管理员（admin）访问，请联系站长或切换管理员账号。
+          当前路径属于「{visLabel}」，其他用户均不可访问。
         </p>
         <Link
           href="/blog"
@@ -109,7 +123,14 @@ export default function ModuleCatchAllPage() {
     );
   }
 
-  if ((matched.route.requireAuth || matched.route.requireRole) && authState !== "ok") {
+  if (
+    (matched.route.requireAuth ||
+      matched.route.requireRole ||
+      matched.route.visibility === "public" ||
+      matched.route.visibility === "personal" ||
+      matched.route.visibility === "private") &&
+    authState !== "ok"
+  ) {
     return (
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center text-sm text-[var(--muted)]">
         校验登录身份中...

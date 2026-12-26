@@ -42,7 +42,17 @@
    - 全站系统概览（用户数、文章/Skill/托管设备/流量日志/封禁与磁盘占用）
    - 成员生命周期管理：实时禁用/启用（JWT 即时失效）、强制重置密码（支持一键生成随机 UUID 强密码）、调整用户博客配额、级联删除普通账号
 
-5. **多租户与公网安全加固**
+5. **模块可见性三态控制 (`module.json` -> `visibility`)**
+
+   | 标记 | 上传 GitHub | 网站访问权限 | 说明 |
+   |---|---|---|---|
+   | `public` | 是 | 仅注册/登录用户 | 未登录访问自动跳转登录页，后端拦截未登录请求 |
+   | `personal` | 是 | 仅管理员 (`admin`) | 源码公开在仓库，站点运行期仅管理员可见与调用 |
+   | `private` | **否** | 仅管理员 (`admin`) | `sync_modules.go` 自动写入 `.gitignore` 并通过本地 `pre-commit` 钩子禁止误提交，站点仅管理员可访问 |
+
+   > 所有自动生成的注册表文件（`backend/internal/registry/generated_modules.go`、`frontend/src/generated/modules.ts`、`frontend/src/generated/module-routes.tsx`）均不进入 Git 追踪，克隆仓库后执行 `go run ./scripts/sync_modules.go`（`dev.ps1`、`npm run dev/build` 与 `Dockerfile` 均已自动执行）即可生成。
+
+6. **多租户与公网安全加固**
    - 四层路由鉴权体系：`API`（公开）/ `Public`（可选鉴权）/ `User`（登录成员）/ `Admin`（仅超管）
    - 宿主机控制面（`id=0` 本机监控、本机终端、本机文件系统、本机防火墙、全站流量、局域网扫描、SSH 隧道）严格锁定 `admin`
    - 非超管全链路 SSRF 防护（拦截回环、RFC1918 私网、云元数据 `169.254.169.254`）、登录/注册 IP 限流、WebSocket `Origin` 校验、反代可信 IP 识别、安全响应头与流量日志自动滚动清理
@@ -91,6 +101,8 @@ Windows 用户可直接运行根目录 `./dev.ps1`。
 | `ADMIN_PASSWORD` | 初始管理员强密码 | `<strong-password>` |
 | `ALLOWED_ORIGINS` | 允许跨域与 WebSocket 的域名列表 | `https://example.com` |
 | `DISABLE_REGISTER` | 设为 `1` 可关闭公开注册 | `0` |
+| `OTP_BASE` | 邮箱验证码服务地址（同机 `127.0.0.1:8025`） | `http://127.0.0.1:8025` |
+| `OTP_KEY` | 邮箱验证码服务 Bearer 密钥（配置后自动开启注册/找回密码邮箱验证） | `<your-otp-key>` |
 | `NEXT_PUBLIC_API_BASE` | 前端 API 前缀（同域反代留空即可） | *(empty for same-origin)* |
 
 ---
@@ -113,6 +125,16 @@ Windows 用户可直接运行根目录 `./dev.ps1`。
 | **DevOps (`modules/devops`)** | Multi-tier server asset groups, 5-format host import/export (OpenSSH, FinalShell, Xshell, PuTTY, JSON), AES-256-GCM encrypted credential vault, concurrent multi-server health inspection, full `@xterm/xterm` 24-bit terminal with N-minute background keep-alive pool, split panes with drag-to-resize, Jump Host chains / SOCKS5·HTTP proxy / Port Knocking, native SFTP file manager & inline editor, smart firewall manager (UFW / Firewalld / iptables / nftables / Windows Defender), and per-device real-time traffic logs with single/batch IP banning. |
 | **Skills (`modules/skills`)** | Public & private prompt/playbook registry with author attribution, tag/category search, Markdown/raw toggle, and `/api/raw/skills/:slug` direct `curl` endpoint. |
 | **Admin (`modules/Admin`)** | Site-wide telemetry dashboard and member management: instant disable/enable (real-time JWT revocation), forced password reset with UUID generator, per-user blog quota control, and cascading account deletion. |
+
+### Module Visibility Tiers (`module.json` -> `visibility`)
+
+| Tier | Pushed to GitHub | Runtime Access | Mechanism |
+|---|---|---|---|
+| `public` | Yes | Registered / logged-in users | Redirects unauthenticated visitors to `/login`; backend upgrades module `Public` routes to `RequireAuth` |
+| `personal` | Yes | Admins (`role == "admin"`) only | Source tracked in Git; hidden from non-admin sidebar, `403` on routes, backend locks all groups to `Admin` |
+| `private` | **No** | Admins (`role == "admin"`) only | Auto-added to `.gitignore` by `scripts/sync_modules.go`, blocked by local `pre-commit` hook, and backend-locked to `Admin` |
+
+> Generated registries (`backend/internal/registry/generated_modules.go`, `frontend/src/generated/modules.ts`, `frontend/src/generated/module-routes.tsx`) are gitignored and regenerated automatically by `go run ./scripts/sync_modules.go` (wired into `dev.ps1`, `frontend/package.json`, and Dockerfiles).
 
 ### Security Architecture
 

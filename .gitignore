@@ -2,6 +2,14 @@
 LOCAL_README.md
 README/LOCAL_*.md
 
+# Auto-generated module registries (rebuilt by scripts/sync_modules.go)
+/backend/internal/registry/generated_modules.go
+/frontend/src/generated/modules.ts
+/frontend/src/generated/module-routes.tsx
+
+# BEGIN MANAGED PRIVATE MODULES (auto-maintained by scripts/sync_modules.go)
+# END MANAGED PRIVATE MODULES
+
 # Runtime databases, secrets & uploaded media
 data/
 backend/data/

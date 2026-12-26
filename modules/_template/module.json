@@ -1,17 +1,18 @@
 {
   "id": "demo",
   "name": "示例模块",
-  "description": "复制本目录并去掉下划线前缀，即可自动出现在左侧导航并挂载后端接口",
+  "description": "复制本目录并去掉下划线前缀即可自动挂载；visibility 支持 public（上传GitHub+注册用户可见）、personal（上传GitHub+仅管理员可见）、private（不上传GitHub+仅管理员可见）",
   "icon": "Puzzle",
   "path": "/demo",
   "order": 90,
-  "requireAuth": false,
+  "visibility": "public",
+  "requireAuth": true,
   "children": [],
   "routes": [
     {
       "path": "/demo",
       "component": "frontend/page.tsx",
-      "requireAuth": false
+      "requireAuth": true
     }
   ]
 }

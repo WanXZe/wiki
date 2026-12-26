@@ -5,6 +5,7 @@
   "icon": "Terminal",
   "path": "/devops",
   "order": 20,
+  "visibility": "public",
   "requireAuth": true,
   "children": [
     {

@@ -17,6 +17,8 @@ type Config struct {
 	AdminPassword   string
 	AllowedOrigins  []string
 	DisableRegister bool
+	OTPBase         string
+	OTPKey          string
 }
 
 func getEnv(key, fallback string) string {
@@ -60,6 +62,8 @@ func Load() *Config {
 	bindAddr := strings.TrimSpace(os.Getenv("BIND_ADDR"))
 	disableReg := strings.EqualFold(strings.TrimSpace(os.Getenv("DISABLE_REGISTER")), "true") ||
 		strings.TrimSpace(os.Getenv("DISABLE_REGISTER")) == "1"
+	otpBase := strings.TrimRight(getEnv("OTP_BASE", "http://127.0.0.1:8025"), "/")
+	otpKey := strings.TrimSpace(os.Getenv("OTP_KEY"))
 
 	return &Config{
 		BindAddr:        bindAddr,
@@ -70,5 +74,7 @@ func Load() *Config {
 		AdminPassword:   getEnv("ADMIN_PASSWORD", "admin123"),
 		AllowedOrigins:  origins,
 		DisableRegister: disableReg,
+		OTPBase:         otpBase,
+		OTPKey:          otpKey,
 	}
 }

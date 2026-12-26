@@ -98,7 +98,7 @@ func (h *adminHandler) overview(c *gin.Context) {
 }
 
 func (h *adminHandler) usersDetail(c *gin.Context) {
-	rows, err := h.db.Query(`SELECT id, username, role, status, created_at FROM users ORDER BY id ASC`)
+	rows, err := h.db.Query(`SELECT id, username, COALESCE(email, ''), role, status, created_at FROM users ORDER BY id ASC`)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -108,6 +108,7 @@ func (h *adminHandler) usersDetail(c *gin.Context) {
 	type userRow struct {
 		ID           int64     `json:"id"`
 		Username     string    `json:"username"`
+		Email        string    `json:"email"`
 		Role         string    `json:"role"`
 		Status       string    `json:"status"`
 		CreatedAt    time.Time `json:"created_at"`
@@ -122,7 +123,7 @@ func (h *adminHandler) usersDetail(c *gin.Context) {
 	items := make([]userRow, 0)
 	for rows.Next() {
 		var u userRow
-		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.Status, &u.CreatedAt); err == nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.Email, &u.Role, &u.Status, &u.CreatedAt); err == nil {
 			items = append(items, u)
 		}
 	}

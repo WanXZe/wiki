@@ -31,6 +31,7 @@ func Init(cfg *config.Config) (*sql.DB, error) {
 CREATE TABLE IF NOT EXISTS users (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	username TEXT UNIQUE NOT NULL,
+	email TEXT NOT NULL DEFAULT '',
 	password_hash TEXT NOT NULL,
 	role TEXT NOT NULL DEFAULT 'user',
 	status TEXT NOT NULL DEFAULT 'active',
@@ -39,8 +40,10 @@ CREATE TABLE IF NOT EXISTS users (
 	if err != nil {
 		return nil, fmt.Errorf("migrate core users: %w", err)
 	}
-	// Safe incremental migration for pre-existing users table
+	// Safe incremental migrations for pre-existing users table
 	_, _ = conn.Exec(`ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`)
+	_, _ = conn.Exec(`ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''`)
+	_, _ = conn.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(LOWER(email)) WHERE email != ''`)
 
 	var userCount int
 	if err := conn.QueryRow("SELECT COUNT(*) FROM users").Scan(&userCount); err != nil {

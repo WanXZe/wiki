@@ -2,6 +2,7 @@ package handler
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,17 +17,107 @@ import (
 	"personal-hub/backend/internal/model"
 	"personal-hub/backend/pkg/config"
 	"personal-hub/backend/pkg/middleware"
+	"personal-hub/backend/pkg/otp"
 )
 
 var reValidUsername = regexp.MustCompile(`^[a-zA-Z0-9_]{3,32}$`)
 
 type AuthHandler struct {
-	db  *sql.DB
-	cfg *config.Config
+	db        *sql.DB
+	cfg       *config.Config
+	otpClient *otp.Client
 }
 
 func NewAuthHandler(db *sql.DB, cfg *config.Config) *AuthHandler {
-	return &AuthHandler{db: db, cfg: cfg}
+	return &AuthHandler{
+		db:        db,
+		cfg:       cfg,
+		otpClient: otp.NewClient(cfg.OTPBase, cfg.OTPKey),
+	}
+}
+
+// AuthConfig exposes non-sensitive authentication policy flags for the login/register UI.
+func (h *AuthHandler) AuthConfig(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{
+		"otp_enabled":      h.otpClient.Enabled(),
+		"disable_register": h.cfg.DisableRegister,
+	})
+}
+
+// SendOTP dispatches an email verification code through the configured local/remote OTP service.
+func (h *AuthHandler) SendOTP(c *gin.Context) {
+	if !h.otpClient.Enabled() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "邮箱验证码服务未启用"})
+		return
+	}
+	var req struct {
+		Email   string `json:"email" binding:"required"`
+		Purpose string `json:"purpose"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入有效的邮箱地址"})
+		return
+	}
+	purpose := strings.ToLower(strings.TrimSpace(req.Purpose))
+	if purpose == "" {
+		purpose = otp.PurposeRegister
+	}
+	if !otp.IsValidPurpose(purpose) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的验证码用途"})
+		return
+	}
+	email, err := otp.NormalizeEmail(req.Email)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	switch purpose {
+	case otp.PurposeRegister:
+		if h.cfg.DisableRegister {
+			c.JSON(http.StatusForbidden, gin.H{"error": "管理员已关闭公开注册"})
+			return
+		}
+		var exists int
+		if err := h.db.QueryRow(`SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER(?)`, email).Scan(&exists); err == nil && exists > 0 {
+			c.JSON(http.StatusConflict, gin.H{"error": "该邮箱已被注册"})
+			return
+		}
+	case otp.PurposeBindEmail:
+		var exists int
+		if err := h.db.QueryRow(`SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER(?)`, email).Scan(&exists); err == nil && exists > 0 {
+			c.JSON(http.StatusConflict, gin.H{"error": "该邮箱已被其他账号绑定"})
+			return
+		}
+	case otp.PurposeResetPassword:
+		var status string
+		err := h.db.QueryRow(`SELECT status FROM users WHERE LOWER(email) = LOWER(?)`, email).Scan(&status)
+		if err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "该邮箱未绑定任何账号"})
+			return
+		}
+		if status == "disabled" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "该账号已被管理员禁用"})
+			return
+		}
+	}
+
+	cooldownSec, err := h.otpClient.Send(c.Request.Context(), email, purpose)
+	if err != nil {
+		if errors.Is(err, otp.ErrCooldown) {
+			c.JSON(http.StatusTooManyRequests, gin.H{
+				"error":        "发送过于频繁，请稍后再试",
+				"retry_after":  cooldownSec,
+			})
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":           true,
+		"cooldown_sec": cooldownSec,
+	})
 }
 
 func (h *AuthHandler) Register(c *gin.Context) {
@@ -37,6 +128,9 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	var req struct {
 		Username string `json:"username" binding:"required"`
 		Password string `json:"password" binding:"required"`
+		Email    string `json:"email"`
+		OTPCode  string `json:"otp_code"`
+		Code     string `json:"code"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入用户名和密码"})
@@ -52,10 +146,46 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
+	var normEmail string
+	if strings.TrimSpace(req.Email) != "" || h.otpClient.Enabled() {
+		var err error
+		normEmail, err = otp.NormalizeEmail(req.Email)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请输入有效的邮箱地址"})
+			return
+		}
+	}
+
 	var exists int
 	if err := h.db.QueryRow(`SELECT COUNT(*) FROM users WHERE LOWER(username) = LOWER(?)`, username).Scan(&exists); err == nil && exists > 0 {
 		c.JSON(http.StatusConflict, gin.H{"error": "用户名已被注册"})
 		return
+	}
+	if normEmail != "" {
+		if err := h.db.QueryRow(`SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER(?)`, normEmail).Scan(&exists); err == nil && exists > 0 {
+			c.JSON(http.StatusConflict, gin.H{"error": "该邮箱已被注册"})
+			return
+		}
+	}
+
+	if h.otpClient.Enabled() {
+		code := strings.TrimSpace(req.OTPCode)
+		if code == "" {
+			code = strings.TrimSpace(req.Code)
+		}
+		if code == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请输入邮箱验证码"})
+			return
+		}
+		valid, err := h.otpClient.Verify(c.Request.Context(), normEmail, otp.PurposeRegister, code)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		if !valid {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "邮箱验证码无效或已过期"})
+			return
+		}
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
@@ -67,17 +197,18 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	now := time.Now().UTC()
 	// Hardcode role = 'user' and status = 'active' so callers can never self-escalate
 	res, err := h.db.Exec(
-		`INSERT INTO users (username, password_hash, role, status, created_at) VALUES (?, ?, 'user', 'active', ?)`,
-		username, string(hash), now,
+		`INSERT INTO users (username, email, password_hash, role, status, created_at) VALUES (?, ?, ?, 'user', 'active', ?)`,
+		username, normEmail, string(hash), now,
 	)
 	if err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "注册失败，用户名可能已存在"})
+		c.JSON(http.StatusConflict, gin.H{"error": "注册失败，用户名或邮箱可能已存在"})
 		return
 	}
 	uid, _ := res.LastInsertId()
 	u := model.User{
 		ID:        uid,
 		Username:  username,
+		Email:     normEmail,
 		Role:      "user",
 		Status:    "active",
 		CreatedAt: now,
@@ -95,6 +226,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 			"uid":        u.ID,
 			"id":         u.ID,
 			"username":   u.Username,
+			"email":      u.Email,
 			"role":       u.Role,
 			"status":     u.Status,
 			"created_at": u.CreatedAt,
@@ -112,11 +244,12 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
+	identifier := strings.TrimSpace(req.Username)
 	var u model.User
 	err := h.db.QueryRow(
-		`SELECT id, username, password_hash, role, status, created_at FROM users WHERE username = ?`,
-		strings.TrimSpace(req.Username),
-	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+		`SELECT id, username, COALESCE(email, ''), password_hash, role, status, created_at FROM users WHERE username = ? OR (email != '' AND LOWER(email) = LOWER(?))`,
+		identifier, identifier,
+	).Scan(&u.ID, &u.Username, &u.Email, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
 		return
@@ -144,11 +277,136 @@ func (h *AuthHandler) Login(c *gin.Context) {
 			"uid":        u.ID,
 			"id":         u.ID,
 			"username":   u.Username,
+			"email":      u.Email,
 			"role":       u.Role,
 			"status":     u.Status,
 			"created_at": u.CreatedAt,
 		},
 	})
+}
+
+// ResetPasswordByOTP resets a user's password after verifying an email OTP with purpose="reset_password".
+func (h *AuthHandler) ResetPasswordByOTP(c *gin.Context) {
+	if !h.otpClient.Enabled() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "邮箱验证码服务未启用"})
+		return
+	}
+	var req struct {
+		Email       string `json:"email" binding:"required"`
+		OTPCode     string `json:"otp_code"`
+		Code        string `json:"code"`
+		NewPassword string `json:"new_password" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请完整填写邮箱、验证码与新密码"})
+		return
+	}
+	email, err := otp.NormalizeEmail(req.Email)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if len(req.NewPassword) < 6 || len(req.NewPassword) > 128 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "新密码长度需在 6~128 位之间"})
+		return
+	}
+	code := strings.TrimSpace(req.OTPCode)
+	if code == "" {
+		code = strings.TrimSpace(req.Code)
+	}
+	if code == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入邮箱验证码"})
+		return
+	}
+
+	var uid int64
+	var status string
+	if err := h.db.QueryRow(`SELECT id, status FROM users WHERE LOWER(email) = LOWER(?)`, email).Scan(&uid, &status); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "该邮箱未绑定任何账号"})
+		return
+	}
+	if status == "disabled" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "该账号已被管理员禁用"})
+		return
+	}
+
+	valid, err := h.otpClient.Verify(c.Request.Context(), email, otp.PurposeResetPassword, code)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	if !valid {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "邮箱验证码无效或已过期"})
+		return
+	}
+
+	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "密码加密失败"})
+		return
+	}
+	if _, err := h.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(newHash), uid); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "更新密码失败"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// BindEmail lets a logged-in user bind or change their verified email address via OTP.
+func (h *AuthHandler) BindEmail(c *gin.Context) {
+	claims, ok := middleware.CurrentUser(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	if !h.otpClient.Enabled() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "邮箱验证码服务未启用"})
+		return
+	}
+	var req struct {
+		Email   string `json:"email" binding:"required"`
+		OTPCode string `json:"otp_code"`
+		Code    string `json:"code"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入邮箱与验证码"})
+		return
+	}
+	email, err := otp.NormalizeEmail(req.Email)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	code := strings.TrimSpace(req.OTPCode)
+	if code == "" {
+		code = strings.TrimSpace(req.Code)
+	}
+	if code == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请输入邮箱验证码"})
+		return
+	}
+
+	var exists int
+	if err := h.db.QueryRow(`SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER(?) AND id != ?`, email, claims.UserID).Scan(&exists); err == nil && exists > 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "该邮箱已被其他账号绑定"})
+		return
+	}
+
+	valid, err := h.otpClient.Verify(c.Request.Context(), email, otp.PurposeBindEmail, code)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	if !valid {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "邮箱验证码无效或已过期"})
+		return
+	}
+
+	if _, err := h.db.Exec(`UPDATE users SET email = ? WHERE id = ?`, email, claims.UserID); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "绑定邮箱失败"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "email": email})
 }
 
 func (h *AuthHandler) Me(c *gin.Context) {
@@ -159,9 +417,9 @@ func (h *AuthHandler) Me(c *gin.Context) {
 	}
 	var u model.User
 	if err := h.db.QueryRow(
-		`SELECT id, username, role, status, created_at FROM users WHERE id = ?`,
+		`SELECT id, username, COALESCE(email, ''), role, status, created_at FROM users WHERE id = ?`,
 		claims.UserID,
-	).Scan(&u.ID, &u.Username, &u.Role, &u.Status, &u.CreatedAt); err != nil {
+	).Scan(&u.ID, &u.Username, &u.Email, &u.Role, &u.Status, &u.CreatedAt); err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "user not found"})
 		return
 	}
@@ -174,6 +432,7 @@ func (h *AuthHandler) Me(c *gin.Context) {
 			"uid":        u.ID,
 			"id":         u.ID,
 			"username":   u.Username,
+			"email":      u.Email,
 			"role":       u.Role,
 			"status":     u.Status,
 			"created_at": u.CreatedAt,
@@ -221,7 +480,7 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 // ==================== Admin User Management ====================
 
 func (h *AuthHandler) ListUsers(c *gin.Context) {
-	rows, err := h.db.Query(`SELECT id, username, role, status, created_at FROM users ORDER BY id ASC`)
+	rows, err := h.db.Query(`SELECT id, username, COALESCE(email, ''), role, status, created_at FROM users ORDER BY id ASC`)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -231,7 +490,7 @@ func (h *AuthHandler) ListUsers(c *gin.Context) {
 	items := make([]model.User, 0)
 	for rows.Next() {
 		var u model.User
-		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.Status, &u.CreatedAt); err == nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.Email, &u.Role, &u.Status, &u.CreatedAt); err == nil {
 			items = append(items, u)
 		}
 	}

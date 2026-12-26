@@ -144,7 +144,7 @@ export function Sidebar() {
 
   function handleLogout() {
     logout();
-    router.push("/blog");
+    router.push("/login");
     router.refresh();
   }
 
@@ -241,7 +241,15 @@ export function Sidebar() {
         </div>
       ) : (
         <nav className="flex-1 space-y-1.5 overflow-y-auto px-2.5 py-3.5">
-          {MODULES.filter((mod) => !mod.requireRole || currentUser?.role === mod.requireRole).map((mod) => {
+          {MODULES.filter((mod) => {
+            if (mod.visibility === "private" || mod.visibility === "personal") {
+              return currentUser?.role === "admin";
+            }
+            if (mod.requireRole) {
+              return currentUser?.role === mod.requireRole;
+            }
+            return true;
+          }).map((mod) => {
             const active = isModuleActive(pathname, mod);
             const hasChildren = mod.children.length > 0;
             const isOpen = Boolean(expandedMods[mod.id]);
@@ -269,6 +277,22 @@ export function Sidebar() {
                       }`}
                     />
                     {!collapsed && <span className="truncate">{mod.name}</span>}
+                    {!collapsed && currentUser?.role === "admin" && mod.visibility === "private" && (
+                      <span
+                        title="私有模块：不上传 GitHub，仅管理员可访问"
+                        className="ml-auto shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-400 ring-1 ring-rose-500/30"
+                      >
+                        私有
+                      </span>
+                    )}
+                    {!collapsed && currentUser?.role === "admin" && mod.visibility === "personal" && (
+                      <span
+                        title="个人模块：上传 GitHub，仅管理员可访问"
+                        className="ml-auto shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-400 ring-1 ring-amber-500/30"
+                      >
+                        个人
+                      </span>
+                    )}
                     {!collapsed && mod.requireAuth && !loggedIn && (
                       <Lock className="ml-auto h-3 w-3 shrink-0 opacity-60" />
                     )}

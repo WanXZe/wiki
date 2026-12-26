@@ -5,6 +5,7 @@
   "icon": "Shield",
   "path": "/OnlyAdminCanAccess",
   "order": 1000,
+  "visibility": "personal",
   "requireAuth": true,
   "requireRole": "admin",
   "children": [

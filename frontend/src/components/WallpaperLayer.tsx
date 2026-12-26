@@ -5,10 +5,11 @@ import { useWorkspace } from "@/lib/workspace-context";
 import { API_BASE, apiFetch } from "@/lib/api";
 
 export function WallpaperLayer() {
-  const { wall, setWall } = useWorkspace();
+  const { currentUser, wall, setWall } = useWorkspace();
 
-  // Sync saved wallpaper config from backend on initial boot
+  // Sync saved wallpaper config from backend once authenticated
   useEffect(() => {
+    if (!currentUser) return;
     apiFetch<{ wall?: Partial<typeof wall> }>("/api/blog/settings")
       .then((res) => {
         if (res?.wall) {
@@ -17,7 +18,7 @@ export function WallpaperLayer() {
       })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [currentUser?.uid]);
 
   // Toggle glass & wallpaper classes on html
   useEffect(() => {

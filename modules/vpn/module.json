@@ -5,6 +5,7 @@
   "icon": "Globe",
   "path": "/vpn",
   "order": 900,
+  "visibility": "personal",
   "requireAuth": true,
   "requireRole": "admin",
   "children": [

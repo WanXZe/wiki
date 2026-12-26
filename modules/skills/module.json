@@ -5,6 +5,8 @@
   "icon": "Sparkles",
   "path": "/skills",
   "order": 30,
+  "visibility": "public",
+  "requireAuth": true,
   "children": [],
   "routes": [
     {

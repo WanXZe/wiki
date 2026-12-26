@@ -19,6 +19,7 @@ export interface AuthUser {
   uid: number;
   id?: number;
   username: string;
+  email?: string;
   role: "admin" | "user" | string;
   status?: string;
 }
